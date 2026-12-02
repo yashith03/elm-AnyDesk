@@ -4,6 +4,7 @@ import {
   MAX_SESSION_VIEWERS,
   PRESENCE_LOOKUP_RATE_LIMIT_MAX_REQUESTS,
   PRESENCE_LOOKUP_RATE_LIMIT_WINDOW_MS,
+  PRESENCE_SESSION_GRACE_TIMEOUT_MS,
   PRESENCE_STALE_TIMEOUT_MS,
   sanitizeHostMediaSelection,
   VIEWER_COLOR_SLOTS,
@@ -323,7 +324,11 @@ export class SignalingCoordinator implements DurableObject {
       .toArray();
     if (rows.length === 0) return false;
     const updatedMs = Date.parse(rows[0].updated_at);
-    if (!Number.isFinite(updatedMs) || nowMs - updatedMs > PRESENCE_STALE_TIMEOUT_MS) {
+    const hasActiveSession = this.getActiveSessionForAccount(accountId) !== null;
+    const staleThresholdMs = hasActiveSession
+      ? PRESENCE_SESSION_GRACE_TIMEOUT_MS
+      : PRESENCE_STALE_TIMEOUT_MS;
+    if (!Number.isFinite(updatedMs) || nowMs - updatedMs > staleThresholdMs) {
       this.markAccountOffline(accountId, 'connection_lost', 'presence_stale');
       return false;
     }
@@ -377,7 +382,12 @@ export class SignalingCoordinator implements DurableObject {
       .toArray();
     for (const row of rows) {
       const updatedMs = Date.parse(row.updated_at);
-      if (!Number.isFinite(updatedMs) || nowMs - updatedMs > PRESENCE_STALE_TIMEOUT_MS) {
+      const hasActiveSession =
+        this.getActiveSessionForAccount(row.account_id) !== null;
+      const staleThresholdMs = hasActiveSession
+        ? PRESENCE_SESSION_GRACE_TIMEOUT_MS
+        : PRESENCE_STALE_TIMEOUT_MS;
+      if (!Number.isFinite(updatedMs) || nowMs - updatedMs > staleThresholdMs) {
         this.markAccountOffline(row.account_id, 'connection_lost', 'presence_stale');
       }
     }
@@ -1254,7 +1264,11 @@ export class SignalingCoordinator implements DurableObject {
         set.delete(serverSocket);
         if (set.size === 0) {
           this.socketsByAccount.delete(account.accountId);
-          this.markAccountOffline(account.accountId, 'connection_lost');
+          // Do not immediately tombstone an active session on transient WS disconnect;
+          // let the active-session presence grace window handle genuine loss.
+          if (this.getActiveSessionForAccount(account.accountId) === null) {
+            this.markAccountOffline(account.accountId, 'connection_lost');
+          }
         }
       }
     };
@@ -2227,6 +2241,7 @@ export class SignalingCoordinator implements DurableObject {
 
       const nowIso = body.timestampIso || new Date(this.now()).toISOString();
       const isHost = body.caller.accountId === gate.session.hostAccountId;
+      this.refreshExistingPresence(body.caller);
 
       if (isHost) {
         sql.exec(
@@ -2484,18 +2499,20 @@ export class SignalingCoordinator implements DurableObject {
       }
 
       if (body.payload) {
+        this.refreshExistingPresence(body.caller);
         const pType = body.payload.type;
         if (
           pType !== 'offer' &&
           pType !== 'answer' &&
           pType !== 'ice-candidate' &&
           pType !== 'media-status' &&
+          pType !== 'ice-restart-request' &&
           pType !== 'teardown'
         ) {
           return errorResponse(
             400,
             'INVALID_SIGNAL_PAYLOAD',
-            'Worker only accepts WebRTC signaling payloads (offer, answer, ice-candidate, media-status, teardown), never media frames or chat payloads.'
+            'Worker only accepts WebRTC signaling payloads (offer, answer, ice-candidate, media-status, ice-restart-request, teardown), never media frames or chat payloads.'
           );
         }
 

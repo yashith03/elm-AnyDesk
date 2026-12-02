@@ -178,3 +178,118 @@ export class ChatImageReassemblyBuffer {
     this.pending.clear();
   }
 }
+
+export interface ClipboardFileLike {
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+}
+
+export interface ClipboardItemLike<TFile extends ClipboardFileLike = ClipboardFileLike> {
+  readonly kind: string;
+  readonly type: string;
+  readonly getAsFile?: () => TFile | null;
+}
+
+export interface ClipboardDataLike<TFile extends ClipboardFileLike = ClipboardFileLike> {
+  readonly items?: ArrayLike<ClipboardItemLike<TFile>> | null;
+  readonly files?: ArrayLike<TFile> | null;
+  readonly getData?: (format: string) => string;
+}
+
+export type ClipboardImageExtractionResult<
+  TFile extends ClipboardFileLike = ClipboardFileLike,
+> =
+  | { readonly kind: 'image'; readonly file: TFile; readonly suggestedName: string }
+  | { readonly kind: 'unsupported_image'; readonly mimeType: string }
+  | { readonly kind: 'none' };
+
+export function resolvePastedImageFilename(
+  rawName: string | undefined,
+  mimeType: string
+): string {
+  const trimmed = (rawName ?? '').trim();
+  if (trimmed && trimmed.toLowerCase() !== 'image.png') {
+    return trimmed;
+  }
+  const normalized = mimeType.trim().toLowerCase();
+  const ext =
+    normalized === 'image/jpeg'
+      ? 'jpg'
+      : normalized === 'image/webp'
+      ? 'webp'
+      : normalized === 'image/gif'
+      ? 'gif'
+      : 'png';
+  return `pasted-image.${ext}`;
+}
+
+/**
+ * Safely extracts an image file from a paste event's `clipboardData` while
+ * preserving plain/multiline text pasting when mixed rich-text + image data
+ * is placed on the clipboard by office/browser apps.
+ */
+export function extractClipboardImageFromPaste<
+  TFile extends ClipboardFileLike = ClipboardFileLike,
+>(
+  clipboardData: ClipboardDataLike<TFile> | null | undefined
+): ClipboardImageExtractionResult<TFile> {
+  if (!clipboardData) {
+    return { kind: 'none' };
+  }
+
+  const plainText = clipboardData.getData?.('text/plain') ?? '';
+  const hasPlainText = plainText.length > 0;
+
+  let unsupportedMime: string | null = null;
+
+  // 1. Prefer explicit copied image files from clipboardData.files (e.g. File Explorer / screenshot file)
+  const files = clipboardData.files;
+  if (files && files.length > 0) {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (!f) continue;
+      const mime = f.type.trim().toLowerCase();
+      if (mime.startsWith('image/')) {
+        if ((SUPPORTED_CHAT_IMAGE_MIME_TYPES as readonly string[]).includes(mime)) {
+          return {
+            kind: 'image',
+            file: f,
+            suggestedName: resolvePastedImageFilename(f.name, mime),
+          };
+        }
+        unsupportedMime = mime;
+      }
+    }
+  }
+
+  // 2. Check clipboardData.items (e.g. Windows Snipping Tool / PrintScreen / Copy Image)
+  // If plain text is also present without an explicit copied file, let native text paste win.
+  const items = clipboardData.items;
+  if (!hasPlainText && items && items.length > 0) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item || item.kind !== 'file') continue;
+      const mime = item.type.trim().toLowerCase();
+      if (!mime.startsWith('image/')) continue;
+      if ((SUPPORTED_CHAT_IMAGE_MIME_TYPES as readonly string[]).includes(mime)) {
+        const file = item.getAsFile?.() ?? null;
+        if (file) {
+          return {
+            kind: 'image',
+            file,
+            suggestedName: resolvePastedImageFilename(file.name, mime),
+          };
+        }
+      } else {
+        unsupportedMime = mime;
+      }
+    }
+  }
+
+  if (unsupportedMime) {
+    return { kind: 'unsupported_image', mimeType: unsupportedMime };
+  }
+
+  return { kind: 'none' };
+}

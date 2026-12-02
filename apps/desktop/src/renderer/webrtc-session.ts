@@ -1,5 +1,6 @@
 import {
   DEFAULT_LIVENESS_CONFIG,
+  DEFAULT_RECOVERY_CONFIG,
   getParticipantColorSlot,
   getSessionViewers,
   PILOT_NETWORK_POLICY,
@@ -14,9 +15,12 @@ import {
   type MediaSourceKind,
   type MediaSourceStatusDescriptor,
   type MediaSourceStatusKind,
+  type NetworkRecoveryConfig,
   type SessionTeardownReceipt,
   type SessionTerminationReason,
   type SessionViewerSummary,
+  type TransportHealthState,
+  type VideoQualityTier,
   type WebRtcSignalPayload,
   type WebRtcTrackDescriptor,
 } from '@elm/protocol';
@@ -26,11 +30,26 @@ import {
   validateChatImageAttachment,
   type ChatImageChunkFrame,
 } from '../shared/chat-attachments';
+import { prepareChatMessageForSend } from '../shared/chat-multiline';
+import {
+  AdaptiveVideoController,
+  LinkRecoveryTracker,
+  VIDEO_QUALITY_TIERS,
+  formatNetDiagnosticLog,
+  getVideoTierBitrate,
+} from '../shared/network-resilience';
 import {
   sanitizePeerContactFrame,
   type PeerContactCardFrame,
   type PeerContactCardPayload,
 } from '../shared/recent-peers';
+import {
+  configureOpusStereoForDeviceAudioSdp,
+  decodeWasapiChunkToFloat32,
+  DEVICE_AUDIO_CONFIG,
+  selectAdaptiveDeviceAudioBitrate,
+  type WorkletRingStats,
+} from '../shared/device-audio';
 
 export interface GuestReceivedTrackInfo {
   readonly source: MediaSourceKind;
@@ -73,6 +92,12 @@ export interface WebRtcReadabilityDiagnostics {
   readonly jitterMs: number | null;
   readonly freezeCount: number | null;
   readonly rttMs: number | null;
+  readonly audioOutboundBitrateKbps?: number | null;
+  readonly audioInboundBitrateKbps?: number | null;
+  readonly audioConcealedSamples?: number | null;
+  readonly deviceAudioBufferMs?: number | null;
+  readonly deviceAudioUnderruns?: number | null;
+  readonly deviceAudioTargetBitrateBps?: number | null;
   readonly isLoopback: boolean;
 }
 
@@ -111,6 +136,10 @@ export interface WebRtcSessionSnapshot {
   readonly teardownReceipt: SessionTeardownReceipt | null;
   readonly restrictiveNetworkLimitationReported: boolean;
   readonly restrictiveNetworkMessage: string | null;
+  readonly transportHealthState: TransportHealthState;
+  readonly reconnectingRemainingMs: number;
+  readonly videoQualityTier: VideoQualityTier;
+  readonly iceRestartsAttempted: number;
   readonly diagnostics: WebRtcReadabilityDiagnostics | null;
 }
 
@@ -120,6 +149,7 @@ export interface WebRtcControllerOptions {
   readonly localAccountId?: string;
   readonly heartbeatIntervalMs?: number;
   readonly livenessTimeoutMs?: number;
+  readonly recoveryConfig?: Partial<NetworkRecoveryConfig>;
   readonly enableBackgroundLivenessTimer?: boolean;
   readonly onGuestViewerCleared?: () => void;
   readonly localContactCard?: PeerContactCardPayload;
@@ -144,6 +174,7 @@ interface ExtraViewerLink {
   viewer: SessionViewerSummary;
   pc: RTCPeerConnection;
   dc: RTCDataChannel | null;
+  livenessDc: RTCDataChannel | null;
   senders: Map<MediaSourceKind, RTCRtpSender>;
   pendingIceCandidates: RTCIceCandidateInit[];
   negotiationQueue: Promise<void>;
@@ -152,6 +183,8 @@ interface ExtraViewerLink {
   incomingMicStream: MediaStream | null;
   lastHeartbeatPerfMs: number;
   livenessArmed: boolean;
+  recovery: LinkRecoveryTracker;
+  adaptiveVideo: AdaptiveVideoController;
   preOpenIceRestartAttempted: boolean;
   iceRestartInProgress: boolean;
   closed: boolean;
@@ -207,6 +240,15 @@ export class ApprovedWebRtcSessionController {
   private readonly pcGuest: RTCPeerConnection | null;
   private hostDataChannel: RTCDataChannel | null = null;
   private guestDataChannel: RTCDataChannel | null = null;
+  private hostLivenessChannel: RTCDataChannel | null = null;
+  private guestLivenessChannel: RTCDataChannel | null = null;
+  private readonly primaryRecovery: LinkRecoveryTracker;
+  private readonly primaryAdaptiveVideo = new AdaptiveVideoController();
+  private deviceAudioWorkletStats: WorkletRingStats | null = null;
+  private readonly deviceAudioTargetBitrateByPeer = new Map<string, number>();
+  private readonly recoveryConfig: NetworkRecoveryConfig;
+  private adaptiveVideoTimerId: ReturnType<typeof setInterval> | null = null;
+  private lastNetDiagLogPerfMs = 0;
   private signalPollTimerId: ReturnType<typeof setInterval> | null = null;
 
   private hostAfterSeq = 0;
@@ -442,7 +484,7 @@ export class ApprovedWebRtcSessionController {
     }
     const messageId = crypto.randomUUID();
     const sentAt = new Date().toISOString();
-    const trimmedText = params.text.trim() || '[Image]';
+    const preparedText = prepareChatMessageForSend(params.text) ?? '[Image]';
     const resolvedSenderName = this.resolveOutgoingSenderName(
       params.senderDisplayName,
       params.sender
@@ -458,7 +500,7 @@ export class ApprovedWebRtcSessionController {
         senderAccountId: params.senderAccountId,
         senderDisplayName: resolvedSenderName,
         sentAt,
-        text: trimmedText,
+        text: preparedText,
         mimeType: params.mimeType.trim().toLowerCase(),
         dataUrl: params.dataUrl,
       });
@@ -479,7 +521,7 @@ export class ApprovedWebRtcSessionController {
       senderAccountId: params.senderAccountId,
       senderDisplayName: resolvedSenderName,
       senderColorSlot,
-      text: trimmedText,
+      text: preparedText,
       sentAt,
     };
     this.messages.push(message);
@@ -566,6 +608,31 @@ export class ApprovedWebRtcSessionController {
 
     this.mode = options?.mode ?? 'loopback';
     this.localRole = options?.localRole ?? 'host';
+    this.recoveryConfig = {
+      heartbeatIntervalMs:
+        options?.recoveryConfig?.heartbeatIntervalMs ??
+        options?.heartbeatIntervalMs ??
+        (this.mode === 'remote'
+          ? DEFAULT_RECOVERY_CONFIG.heartbeatIntervalMs
+          : DEFAULT_LIVENESS_CONFIG.heartbeatIntervalMs),
+      reconnectingThresholdMs:
+        options?.recoveryConfig?.reconnectingThresholdMs ??
+        (this.mode === 'remote'
+          ? DEFAULT_RECOVERY_CONFIG.reconnectingThresholdMs
+          : options?.livenessTimeoutMs ?? DEFAULT_LIVENESS_CONFIG.livenessTimeoutMs),
+      recoveryGracePeriodMs:
+        options?.recoveryConfig?.recoveryGracePeriodMs ??
+        (this.mode === 'remote'
+          ? DEFAULT_RECOVERY_CONFIG.recoveryGracePeriodMs
+          : 0),
+      iceRestartBackoffMs:
+        options?.recoveryConfig?.iceRestartBackoffMs ??
+        DEFAULT_RECOVERY_CONFIG.iceRestartBackoffMs,
+    };
+    this.primaryRecovery = new LinkRecoveryTracker(
+      performance.now(),
+      this.recoveryConfig
+    );
     this.localAccountId =
       options?.localAccountId ||
       (this.localRole === 'host'
@@ -622,8 +689,19 @@ export class ApprovedWebRtcSessionController {
         guestIce === 'failed'
       ) {
         console.warn(
-          `[ELM-WEBRTC] transport-failed role=${this.localRole} ICE=${hostIce}/${guestIce} PC=${hostConn}/${guestConn} extraViewers=${this.extraViewerLinks.size}`
+          `[ELM-WEBRTC] transport-failed role=${this.localRole} ICE=${hostIce}/${guestIce} PC=${hostConn}/${guestConn} extraViewers=${this.extraViewerLinks.size} armed=${this.remoteLivenessArmed}`
         );
+        // Once a remote session is established, hand off mid-session ICE/PC failures to
+        // the non-destructive 45s recovery state machine rather than tearing down immediately.
+        if (
+          this.mode === 'remote' &&
+          this.remoteLivenessArmed &&
+          this.recoveryConfig.recoveryGracePeriodMs > 0
+        ) {
+          void this.runLivenessTick();
+          this.emitChange();
+          return;
+        }
         // In multi-viewer mode on Host, primary viewer transport failure must NOT kill remaining viewers.
         if (
           this.mode === 'remote' &&
@@ -667,6 +745,20 @@ export class ApprovedWebRtcSessionController {
             this.abruptFaultStartedPerfMs ?? performance.now(),
         });
         return;
+      }
+      if (
+        this.mode === 'remote' &&
+        this.remoteLivenessArmed &&
+        (hostIce === 'disconnected' ||
+          guestIce === 'disconnected' ||
+          hostConn === 'disconnected' ||
+          guestConn === 'disconnected' ||
+          hostIce === 'connected' ||
+          guestIce === 'connected' ||
+          hostIce === 'completed' ||
+          guestIce === 'completed')
+      ) {
+        void this.runLivenessTick();
       }
       this.emitChange();
     };
@@ -749,13 +841,18 @@ export class ApprovedWebRtcSessionController {
         this.emitChange();
       };
 
-      // Guest B receives the reliable, ordered DataChannel created by Host A
+      // Guest B receives DataChannels created by Host A (reliable chat + unordered liveness)
       this.pcGuest.ondatachannel = (event) => {
         if (this.closed) return;
         const channel = event.channel;
         console.log(
           `[ELM-WEBRTC] guest.ondatachannel localAccountId=${this.localAccountId} label=${channel.label} state=${channel.readyState}`
         );
+        if (channel.label === 'elm-liveness') {
+          this.guestLivenessChannel = channel;
+          this.attachLivenessChannelHandlers(channel, 'guest');
+          return;
+        }
         this.guestDataChannel = channel;
         this.attachDataChannelHandlers(channel, 'guest');
       };
@@ -787,6 +884,54 @@ export class ApprovedWebRtcSessionController {
     }
   }
 
+  private attachLivenessChannelHandlers(
+    channel: RTCDataChannel,
+    side: 'host' | 'guest'
+  ): void {
+    channel.onopen = () => {
+      if (this.closed) return;
+      if (this.mode === 'remote') {
+        const nowPerf = performance.now();
+        this.lastHostHeartbeatPerfMs = nowPerf;
+        this.lastGuestHeartbeatPerfMs = nowPerf;
+        this.remoteLivenessArmed = true;
+        this.primaryRecovery.arm(nowPerf);
+      }
+      this.emitChange();
+    };
+    channel.onmessage = (event) => {
+      if (this.closed) return;
+      try {
+        const parsed = JSON.parse(String(event.data)) as {
+          __elmControl?: string;
+          sender?: 'host' | 'guest';
+        };
+        if (parsed && parsed.__elmControl === 'liveness-heartbeat') {
+          const nowPerf = performance.now();
+          if (parsed.sender === 'host' && !this.hostHeartbeatSuppressed) {
+            this.lastHostHeartbeatPerfMs = nowPerf;
+            if (side === 'guest') {
+              this.primaryRecovery.recordHeartbeat(nowPerf);
+            }
+          } else if (parsed.sender === 'guest' && !this.guestHeartbeatSuppressed) {
+            this.lastGuestHeartbeatPerfMs = nowPerf;
+            if (side === 'host') {
+              this.primaryRecovery.recordHeartbeat(nowPerf);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed liveness frame
+      }
+    };
+    channel.onclose = () => {
+      this.emitChange();
+    };
+    channel.onerror = () => {
+      this.emitChange();
+    };
+  }
+
   private attachDataChannelHandlers(
     channel: RTCDataChannel,
     side: 'host' | 'guest'
@@ -797,6 +942,7 @@ export class ApprovedWebRtcSessionController {
         this.lastHostHeartbeatPerfMs = nowPerf;
         this.lastGuestHeartbeatPerfMs = nowPerf;
         this.remoteLivenessArmed = true;
+        this.primaryRecovery.arm(nowPerf);
       }
       if (
         !this.closed &&
@@ -1016,13 +1162,31 @@ export class ApprovedWebRtcSessionController {
           const nowPerf = performance.now();
           if (parsed.sender === 'host' && !this.hostHeartbeatSuppressed) {
             this.lastHostHeartbeatPerfMs = nowPerf;
+            if (side === 'guest') {
+              this.primaryRecovery.recordHeartbeat(nowPerf);
+            }
           } else if (
             parsed.sender === 'guest' &&
             !this.guestHeartbeatSuppressed
           ) {
             this.lastGuestHeartbeatPerfMs = nowPerf;
+            if (side === 'host') {
+              this.primaryRecovery.recordHeartbeat(nowPerf);
+            }
           }
           return;
+        }
+
+        // Any other non-teardown peer frame on the DataChannel also proves peer liveness
+        if (parsed && parsed.__elmControl !== 'teardown-notice') {
+          const nowPerf = performance.now();
+          if (side === 'guest' && !this.hostHeartbeatSuppressed) {
+            this.lastHostHeartbeatPerfMs = nowPerf;
+            this.primaryRecovery.recordHeartbeat(nowPerf);
+          } else if (side === 'host' && !this.guestHeartbeatSuppressed) {
+            this.lastGuestHeartbeatPerfMs = nowPerf;
+            this.primaryRecovery.recordHeartbeat(nowPerf);
+          }
         }
 
         if (parsed.__elmControl === 'teardown-notice') {
@@ -1175,6 +1339,18 @@ export class ApprovedWebRtcSessionController {
       });
       this.attachDataChannelHandlers(this.hostDataChannel, 'host');
 
+      // Dedicated unordered/unreliable DataChannel for liveness heartbeats so head-of-line
+      // blocking from large chat/image transfers never triggers false disconnects
+      try {
+        this.hostLivenessChannel = this.pcHost.createDataChannel('elm-liveness', {
+          ordered: false,
+          maxRetransmits: 0,
+        });
+        this.attachLivenessChannelHandlers(this.hostLivenessChannel, 'host');
+      } catch {
+        this.hostLivenessChannel = null;
+      }
+
       await this.renegotiateHostToGuest();
       if (this.closed) return this.getSnapshot();
       if (this.mode === 'loopback') {
@@ -1211,15 +1387,30 @@ export class ApprovedWebRtcSessionController {
     this.lastHostHeartbeatPerfMs = nowPerf;
     this.lastGuestHeartbeatPerfMs = nowPerf;
 
+    const effectiveIntervalMs =
+      this.mode === 'remote'
+        ? this.recoveryConfig.heartbeatIntervalMs
+        : this.heartbeatIntervalMs;
+
     this.livenessTimerId = setInterval(() => {
       void this.runLivenessTick();
-    }, this.heartbeatIntervalMs);
+    }, effectiveIntervalMs);
+
+    if (this.mode === 'remote' && this.localRole === 'host') {
+      this.adaptiveVideoTimerId = setInterval(() => {
+        void this.runAdaptiveVideoTick();
+      }, 2000);
+    }
   }
 
   public stopLivenessMonitor(): void {
     if (this.livenessTimerId !== null) {
       clearInterval(this.livenessTimerId);
       this.livenessTimerId = null;
+    }
+    if (this.adaptiveVideoTimerId !== null) {
+      clearInterval(this.adaptiveVideoTimerId);
+      this.adaptiveVideoTimerId = null;
     }
   }
 
@@ -1228,7 +1419,8 @@ export class ApprovedWebRtcSessionController {
     const nowPerf = performance.now();
     const nowEpoch = Date.now();
 
-    // 1. Send heartbeats for local peer(s)
+    // 1. Send heartbeats for local peer(s) — prefer dedicated unordered elm-liveness channel,
+    // falling back to elm-private-chat when elm-liveness is not open.
     const shouldSendHost =
       (this.mode === 'loopback' || this.localRole === 'host') &&
       !this.hostHeartbeatSuppressed;
@@ -1243,17 +1435,30 @@ export class ApprovedWebRtcSessionController {
         sender: 'host',
         sessionId: this.session.sessionId,
       });
-      if (this.hostDataChannel?.readyState === 'open') {
+      const primaryTargetCh =
+        this.hostLivenessChannel?.readyState === 'open'
+          ? this.hostLivenessChannel
+          : this.hostDataChannel?.readyState === 'open'
+          ? this.hostDataChannel
+          : null;
+      if (primaryTargetCh) {
         try {
-          this.hostDataChannel.send(hbFrame);
+          primaryTargetCh.send(hbFrame);
         } catch {
           // Ignore send failure; liveness check below will catch it
         }
       }
       for (const link of this.extraViewerLinks.values()) {
-        if (!link.closed && link.dc?.readyState === 'open') {
+        if (link.closed) continue;
+        const extraCh =
+          link.livenessDc?.readyState === 'open'
+            ? link.livenessDc
+            : link.dc?.readyState === 'open'
+            ? link.dc
+            : null;
+        if (extraCh) {
           try {
-            link.dc.send(hbFrame);
+            extraCh.send(hbFrame);
           } catch {
             // Ignore send failure; per-viewer liveness check handles it
           }
@@ -1277,9 +1482,15 @@ export class ApprovedWebRtcSessionController {
 
     if (shouldSendGuest) {
       this.lastGuestHeartbeatPerfMs = nowPerf;
-      if (this.guestDataChannel?.readyState === 'open') {
+      const guestTargetCh =
+        this.guestLivenessChannel?.readyState === 'open'
+          ? this.guestLivenessChannel
+          : this.guestDataChannel?.readyState === 'open'
+          ? this.guestDataChannel
+          : null;
+      if (guestTargetCh) {
         try {
-          this.guestDataChannel.send(
+          guestTargetCh.send(
             JSON.stringify({
               __elmControl: 'liveness-heartbeat',
               sender: 'guest',
@@ -1308,69 +1519,313 @@ export class ApprovedWebRtcSessionController {
         });
     }
 
-    // 1b. Host: independently check liveness of each extra viewer (never tears down other viewers)
+    // 1b. Host: independently evaluate recovery state machine for each extra viewer
+    // (never tears down other viewers or the session)
     if (this.mode === 'remote' && this.localRole === 'host') {
+      let extraChanged = false;
       for (const [viewerId, link] of Array.from(this.extraViewerLinks.entries())) {
         if (link.closed || !link.livenessArmed) continue;
-        const extraSilenceMs = Math.max(0, nowPerf - link.lastHeartbeatPerfMs);
-        if (extraSilenceMs > this.livenessTimeoutMs) {
+        const dcOpen =
+          link.livenessDc?.readyState === 'open' || link.dc?.readyState === 'open';
+        const res = link.recovery.evaluateTick({
+          nowPerf,
+          iceState: link.pc.iceConnectionState,
+          pcState: link.pc.connectionState,
+          dcOpen,
+          isDegraded: link.adaptiveVideo.isDegraded(),
+        });
+        if (res.enteredReconnecting) {
           console.warn(
-            `[ELM-WEBRTC] extra-viewer liveness timeout viewer=${viewerId} silenceMs=${Math.round(extraSilenceMs)} -> removing viewer only`
+            formatNetDiagnosticLog({
+              event: 'ENTER_RECONNECTING',
+              role: 'host',
+              sessionId: this.session.sessionId,
+              peerSlot: link.viewer.colorSlot,
+              state: res.state,
+              iceState: link.pc.iceConnectionState,
+              pcState: link.pc.connectionState,
+              hbGapMs: res.silenceMs,
+              detail: `graceRemainingMs=${Math.round(res.remainingGraceMs)}`,
+            })
+          );
+          extraChanged = true;
+        }
+        if (res.shouldTriggerIceRestart) {
+          console.warn(
+            formatNetDiagnosticLog({
+              event: 'ICE_RESTART_ATTEMPT',
+              role: 'host',
+              sessionId: this.session.sessionId,
+              peerSlot: link.viewer.colorSlot,
+              state: res.state,
+              iceState: link.pc.iceConnectionState,
+              pcState: link.pc.connectionState,
+              iceRestarts: res.restartAttemptNumber,
+              detail: `graceRemainingMs=${Math.round(res.remainingGraceMs)}`,
+            })
+          );
+          if (typeof link.pc.restartIce === 'function') {
+            link.pc.restartIce();
+          }
+          void this.renegotiateExtraViewer(link, { iceRestart: true });
+          extraChanged = true;
+        }
+        if (res.recovered) {
+          const dropRes = link.adaptiveVideo.dropToSurvivalOnRecovery();
+          console.log(
+            formatNetDiagnosticLog({
+              event: 'RECOVERED',
+              role: 'host',
+              sessionId: this.session.sessionId,
+              peerSlot: link.viewer.colorSlot,
+              state: res.state,
+              iceState: link.pc.iceConnectionState,
+              pcState: link.pc.connectionState,
+              videoTier: dropRes.toTier,
+              detail: `downtimeMs=${Math.round(res.recoveryDowntimeMs)}`,
+            })
+          );
+          const videoSender = link.senders.get('screenVideo');
+          if (videoSender) {
+            void this.applyVideoTierToSender(
+              videoSender,
+              link.adaptiveVideo.getTier()
+            );
+          }
+          if (this.hostSenders.size > 0) {
+            void this.sendSignalFrom(
+              this.session.hostAccountId,
+              {
+                type: 'media-status',
+                activeTracks: this.buildActiveTrackDescriptors(),
+                sourceStatuses: {},
+              },
+              viewerId
+            );
+          }
+          extraChanged = true;
+        }
+        if (res.graceExpired) {
+          console.warn(
+            formatNetDiagnosticLog({
+              event: 'TERMINAL_TEARDOWN',
+              role: 'host',
+              sessionId: this.session.sessionId,
+              peerSlot: link.viewer.colorSlot,
+              state: 'ended',
+              iceState: link.pc.iceConnectionState,
+              pcState: link.pc.connectionState,
+              detail: 'extra_viewer_recovery_grace_expired',
+            })
           );
           this.removeExtraViewerLink(viewerId);
-          this.emitChange();
+          extraChanged = true;
         }
+      }
+      if (extraChanged) {
+        this.emitChange();
       }
     }
 
-    // 2. Check peer-to-peer liveness silence against threshold
-    // In remote mode, wait until DataChannel has opened once so initial ICE/DTLS setup never prematurely disconnects.
+    // 2. Evaluate primary link liveness / non-destructive recovery
     if (this.mode === 'remote' && !this.remoteLivenessArmed) {
       return;
     }
-    const hostSilenceMs = Math.max(0, nowPerf - this.lastHostHeartbeatPerfMs);
-    const guestSilenceMs = Math.max(0, nowPerf - this.lastGuestHeartbeatPerfMs);
-    const hostExpired =
-      (this.mode === 'loopback' || this.localRole === 'guest') &&
-      hostSilenceMs > this.livenessTimeoutMs;
-    const primaryViewerActiveOnHost =
-      this.mode === 'loopback' || this.primaryViewerAccountId !== null;
-    const guestExpired =
-      (this.mode === 'loopback' || this.localRole === 'host') &&
-      primaryViewerActiveOnHost &&
-      guestSilenceMs > this.livenessTimeoutMs;
 
     if (
       this.mode === 'remote' &&
-      this.localRole === 'host' &&
-      guestExpired &&
-      !hostExpired &&
-      this.extraViewerLinks.size > 0
+      this.recoveryConfig.recoveryGracePeriodMs > 0
     ) {
-      console.warn(
-        `[ELM-WEBRTC] primary-viewer liveness timeout silenceMs=${Math.round(guestSilenceMs)} while ${this.extraViewerLinks.size} extra viewer(s) active -> detaching primary only`
-      );
-      this.detachPrimaryViewerOnly('liveness_timeout_primary_viewer');
-    } else if (hostExpired || guestExpired) {
-      const defaultSub =
-        hostExpired && guestExpired
-          ? 'liveness_timeout_both_peers'
-          : hostExpired
-          ? 'liveness_timeout_host_a'
-          : 'liveness_timeout_guest_b';
-      console.warn(
-        `[ELM-WEBRTC] liveness-teardown role=${this.localRole} subReason=${defaultSub} hostSilenceMs=${Math.round(hostSilenceMs)} guestSilenceMs=${Math.round(guestSilenceMs)}`
-      );
-      await this.executeIdempotentTeardown('connection_lost', {
-        subReason: this.abruptFaultSubReason ?? defaultSub,
-        detectionStartedAtMs:
-          this.abruptFaultStartedPerfMs ??
-          nowPerf - Math.max(hostSilenceMs, guestSilenceMs),
-      });
-      return;
+      const primaryActive =
+        this.localRole === 'guest' || this.primaryViewerAccountId !== null;
+      if (primaryActive) {
+        const pc = this.localRole === 'host' ? this.pcHost : this.pcGuest;
+        const dcOpen =
+          this.localRole === 'host'
+            ? this.hostLivenessChannel?.readyState === 'open' ||
+              this.hostDataChannel?.readyState === 'open'
+            : this.guestLivenessChannel?.readyState === 'open' ||
+              this.guestDataChannel?.readyState === 'open';
+        const peerSilenceMs =
+          this.localRole === 'host'
+            ? Math.max(0, nowPerf - this.lastGuestHeartbeatPerfMs)
+            : Math.max(0, nowPerf - this.lastHostHeartbeatPerfMs);
+
+        const res = this.primaryRecovery.evaluateTick({
+          nowPerf,
+          iceState: pc?.iceConnectionState ?? 'closed',
+          pcState: pc?.connectionState ?? 'closed',
+          dcOpen,
+          isDegraded:
+            this.localRole === 'host'
+              ? this.primaryAdaptiveVideo.isDegraded()
+              : false,
+        });
+
+        if (res.enteredReconnecting) {
+          const secs = Math.ceil(res.remainingGraceMs / 1000);
+          this.lastStatusBanner = `Connection unstable — reconnecting (${secs}s remaining)…`;
+          console.warn(
+            formatNetDiagnosticLog({
+              event: 'ENTER_RECONNECTING',
+              role: this.localRole,
+              sessionId: this.session.sessionId,
+              peerSlot: 1,
+              state: res.state,
+              iceState: pc?.iceConnectionState ?? 'closed',
+              pcState: pc?.connectionState ?? 'closed',
+              hbGapMs: peerSilenceMs,
+              detail: `graceRemainingMs=${Math.round(res.remainingGraceMs)}`,
+            })
+          );
+          this.emitChange();
+        }
+
+        if (res.shouldTriggerIceRestart) {
+          console.warn(
+            formatNetDiagnosticLog({
+              event: 'ICE_RESTART_ATTEMPT',
+              role: this.localRole,
+              sessionId: this.session.sessionId,
+              peerSlot: 1,
+              state: res.state,
+              iceState: pc?.iceConnectionState ?? 'closed',
+              pcState: pc?.connectionState ?? 'closed',
+              iceRestarts: res.restartAttemptNumber,
+              detail: `graceRemainingMs=${Math.round(res.remainingGraceMs)}`,
+            })
+          );
+          if (this.localRole === 'host') {
+            if (this.pcHost && typeof this.pcHost.restartIce === 'function') {
+              this.pcHost.restartIce();
+            }
+            void this.renegotiateHostToGuest({ iceRestart: true });
+          } else {
+            // Guest asks Host to initiate glare-safe ICE restart
+            void this.sendSignalFrom(this.localAccountId, {
+              type: 'ice-restart-request',
+              reason: 'liveness_recovery',
+              requestedAt: new Date().toISOString(),
+            });
+          }
+          this.emitChange();
+        }
+
+        if (res.recovered) {
+          const survivalTier =
+            this.localRole === 'host'
+              ? this.primaryAdaptiveVideo.dropToSurvivalOnRecovery().toTier
+              : undefined;
+          console.log(
+            formatNetDiagnosticLog({
+              event: 'RECOVERED',
+              role: this.localRole,
+              sessionId: this.session.sessionId,
+              peerSlot: 1,
+              state: res.state,
+              iceState: pc?.iceConnectionState ?? 'connected',
+              pcState: pc?.connectionState ?? 'connected',
+              videoTier: survivalTier,
+              detail: `downtimeMs=${Math.round(res.recoveryDowntimeMs)}`,
+            })
+          );
+          if (this.localRole === 'host') {
+            const videoSender = this.hostSenders.get('screenVideo')?.sender;
+            if (videoSender && survivalTier !== undefined) {
+              void this.applyVideoTierToSender(videoSender, survivalTier);
+            }
+            if (this.hostSenders.size > 0) {
+              void this.sendSignalFrom(
+                this.session.hostAccountId,
+                {
+                  type: 'media-status',
+                  activeTracks: this.buildActiveTrackDescriptors(),
+                  sourceStatuses: {},
+                },
+                this.primaryViewerAccountId ?? undefined
+              );
+            }
+          }
+          this.lastStatusBanner = 'Connection restored.';
+          this.emitChange();
+        }
+
+        if (res.graceExpired) {
+          console.warn(
+            formatNetDiagnosticLog({
+              event: 'TERMINAL_TEARDOWN',
+              role: this.localRole,
+              sessionId: this.session.sessionId,
+              peerSlot: 1,
+              state: 'ended',
+              iceState: pc?.iceConnectionState ?? 'failed',
+              pcState: pc?.connectionState ?? 'failed',
+              hbGapMs: peerSilenceMs,
+              detail: 'recovery_grace_period_expired',
+            })
+          );
+          if (
+            this.localRole === 'host' &&
+            this.extraViewerLinks.size > 0
+          ) {
+            this.detachPrimaryViewerOnly('recovery_grace_period_expired');
+          } else {
+            await this.executeIdempotentTeardown('connection_lost', {
+              subReason:
+                this.abruptFaultSubReason ?? 'recovery_grace_period_expired',
+              detectionStartedAtMs:
+                this.abruptFaultStartedPerfMs ?? nowPerf - peerSilenceMs,
+            });
+            return;
+          }
+        } else if (res.state === 'reconnecting') {
+          const secs = Math.ceil(res.remainingGraceMs / 1000);
+          this.lastStatusBanner = `Connection unstable — reconnecting (${secs}s remaining)…`;
+          this.emitChange();
+        }
+      }
+    } else {
+      // Loopback fast-teardown mode (preserves Phase 4 rapid unit test expectations)
+      const hostSilenceMs = Math.max(0, nowPerf - this.lastHostHeartbeatPerfMs);
+      const guestSilenceMs = Math.max(0, nowPerf - this.lastGuestHeartbeatPerfMs);
+      const hostExpired =
+        (this.mode === 'loopback' || this.localRole === 'guest') &&
+        hostSilenceMs > this.livenessTimeoutMs;
+      const primaryViewerActiveOnHost =
+        this.mode === 'loopback' || this.primaryViewerAccountId !== null;
+      const guestExpired =
+        (this.mode === 'loopback' || this.localRole === 'host') &&
+        primaryViewerActiveOnHost &&
+        guestSilenceMs > this.livenessTimeoutMs;
+
+      if (hostExpired || guestExpired) {
+        const defaultSub =
+          hostExpired && guestExpired
+            ? 'liveness_timeout_both_peers'
+            : hostExpired
+            ? 'liveness_timeout_host_a'
+            : 'liveness_timeout_guest_b';
+        console.warn(
+          `[ELM-WEBRTC] liveness-teardown role=${this.localRole} subReason=${defaultSub} hostSilenceMs=${Math.round(hostSilenceMs)} guestSilenceMs=${Math.round(guestSilenceMs)}`
+        );
+        await this.executeIdempotentTeardown('connection_lost', {
+          subReason: this.abruptFaultSubReason ?? defaultSub,
+          detectionStartedAtMs:
+            this.abruptFaultStartedPerfMs ??
+            nowPerf - Math.max(hostSilenceMs, guestSilenceMs),
+        });
+        return;
+      }
     }
 
     // 3. Check coordinator liveness & presence state (detects abrupt offline/internet drop on coordinator)
+    const coordLivenessTimeoutMs =
+      this.mode === 'remote'
+        ? Math.max(
+            this.livenessTimeoutMs,
+            this.recoveryConfig.recoveryGracePeriodMs
+          )
+        : this.livenessTimeoutMs;
     const coordCheck = await window.elmDesktop.checkSessionLiveness({
       sessionId: this.session.sessionId,
       callerAccountId:
@@ -1380,7 +1835,7 @@ export class ApprovedWebRtcSessionController {
             : this.session.guestAccountId
           : this.session.hostAccountId,
       nowMs: nowEpoch,
-      livenessTimeoutMs: this.livenessTimeoutMs,
+      livenessTimeoutMs: coordLivenessTimeoutMs,
     });
     if (coordCheck.ok && coordCheck.data && !coordCheck.data.alive) {
       await this.executeIdempotentTeardown(
@@ -1394,6 +1849,245 @@ export class ApprovedWebRtcSessionController {
             this.abruptFaultStartedPerfMs ?? performance.now(),
         }
       );
+    }
+  }
+
+  private async applyVideoTierToSender(
+    sender: RTCRtpSender,
+    tier: VideoQualityTier
+  ): Promise<void> {
+    if (this.closed) return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      const cfg = VIDEO_QUALITY_TIERS[tier];
+      const viewerCount = Math.max(1, getSessionViewers(this.session).length);
+      const maxBitrate = getVideoTierBitrate(tier, viewerCount);
+
+      params.encodings[0].maxBitrate = maxBitrate;
+      params.encodings[0].maxFramerate = cfg.maxFramerate;
+      params.encodings[0].scaleResolutionDownBy = cfg.scaleResolutionDownBy;
+      // Prioritize audio and chat over video under congestion
+      (params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority =
+        'low';
+      (
+        params as RTCRtpSendParameters & { degradationPreference?: string }
+      ).degradationPreference = cfg.degradationPreference;
+
+      await sender.setParameters(params);
+    } catch {
+      // Ignore setParameters errors on closed or mock RTCRtpSender
+    }
+  }
+
+  private async applyDeviceAudioSenderParameters(
+    sender: RTCRtpSender,
+    targetBitrateBps: number,
+    peerKey: string
+  ): Promise<void> {
+    if (this.closed) return;
+    if (this.deviceAudioTargetBitrateByPeer.get(peerKey) === targetBitrateBps) {
+      return;
+    }
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = targetBitrateBps;
+      (
+        params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }
+      ).priority = 'high';
+      await sender.setParameters(params);
+      this.deviceAudioTargetBitrateByPeer.set(peerKey, targetBitrateBps);
+    } catch {
+      // Ignore setParameters errors on closed or mock RTCRtpSender
+    }
+  }
+
+  private applyDeviceAudioOpusStereoToSdp(
+    pc: RTCPeerConnection,
+    sdp: string,
+    peerKey: string
+  ): string {
+    const deviceEntry = this.hostSenders.get('deviceAudio');
+    if (!deviceEntry || !sdp) return sdp;
+    const mids: string[] = [];
+    try {
+      for (const t of pc.getTransceivers()) {
+        if (t.sender?.track?.id === deviceEntry.track.id && t.mid) {
+          mids.push(t.mid);
+        }
+      }
+    } catch {
+      // Ignore if getTransceivers unavailable in mock
+    }
+    const targetBitrate =
+      this.deviceAudioTargetBitrateByPeer.get(peerKey) ??
+      DEVICE_AUDIO_CONFIG.targetBitrateBps;
+    return configureOpusStereoForDeviceAudioSdp(sdp, {
+      deviceAudioStreamIds: [deviceEntry.stream.id, STREAM_ID_BY_SOURCE.deviceAudio],
+      deviceAudioMids: mids,
+      maxAverageBitrate: targetBitrate,
+    });
+  }
+
+  private async runAdaptiveVideoTick(): Promise<void> {
+    if (this.closed || this.mode !== 'remote' || this.localRole !== 'host') {
+      return;
+    }
+    const nowPerf = performance.now();
+    const hostVideoEntry = this.hostSenders.get('screenVideo');
+    const hostDeviceAudioEntry = this.hostSenders.get('deviceAudio');
+    if (!hostVideoEntry && !hostDeviceAudioEntry) return;
+
+    const samplePeer = async (
+      pc: RTCPeerConnection,
+      sender: RTCRtpSender | undefined,
+      deviceAudioSender: RTCRtpSender | undefined,
+      controller: AdaptiveVideoController,
+      peerLabel: string,
+      peerSlot: number
+    ): Promise<boolean> => {
+      if ((!sender && !deviceAudioSender) || typeof pc.getStats !== 'function') {
+        return false;
+      }
+      try {
+        const stats = await pc.getStats();
+        let qualityLimitationReason: string | null = null;
+        let packetsLost = 0;
+        let packetsReceived = 0;
+        let rttMs: number | null = null;
+
+        stats.forEach((report) => {
+          const r = report as Record<string, unknown>;
+          if (r.type === 'outbound-rtp' && r.kind === 'video') {
+            if (typeof r.qualityLimitationReason === 'string') {
+              qualityLimitationReason = r.qualityLimitationReason;
+            }
+          } else if (r.type === 'remote-inbound-rtp' && r.kind === 'video') {
+            if (typeof r.packetsLost === 'number') {
+              packetsLost += Math.max(0, r.packetsLost);
+            }
+            if (typeof r.packetsReceived === 'number') {
+              packetsReceived += Math.max(0, r.packetsReceived);
+            }
+            if (typeof r.roundTripTime === 'number' && r.roundTripTime >= 0) {
+              rttMs = r.roundTripTime * 1000;
+            }
+          } else if (
+            r.type === 'candidate-pair' &&
+            (r.state === 'succeeded' || r.nominated === true)
+          ) {
+            if (
+              rttMs === null &&
+              typeof r.currentRoundTripTime === 'number' &&
+              r.currentRoundTripTime >= 0
+            ) {
+              rttMs = r.currentRoundTripTime * 1000;
+            }
+          }
+        });
+
+        const totalPackets = packetsLost + packetsReceived;
+        const packetLossPercent =
+          totalPackets > 0 ? (packetsLost / totalPackets) * 100 : null;
+
+        const decision = controller.recordSample({
+          rttMs,
+          packetLossPercent,
+          qualityLimitationReason,
+        });
+
+        if (deviceAudioSender) {
+          const targetAudioBitrate = selectAdaptiveDeviceAudioBitrate({
+            videoTier: decision.toTier,
+            packetLossPercent,
+            rttMs,
+          });
+          await this.applyDeviceAudioSenderParameters(
+            deviceAudioSender,
+            targetAudioBitrate,
+            peerLabel
+          );
+        }
+
+        if (decision.changed && sender) {
+          await this.applyVideoTierToSender(sender, decision.toTier);
+          console.log(
+            formatNetDiagnosticLog({
+              event: 'VIDEO_TIER_CHANGE',
+              role: 'host',
+              sessionId: this.session.sessionId,
+              peerSlot,
+              state: this.primaryRecovery.getState(),
+              iceState: pc.iceConnectionState,
+              pcState: pc.connectionState,
+              rttMs,
+              lossPct: packetLossPercent,
+              videoTier: decision.toTier,
+              detail: `${decision.fromTier}->${decision.toTier}`,
+            })
+          );
+          return true;
+        }
+
+        const isDegradedOrReconnecting =
+          decision.toTier <= 1 || this.primaryRecovery.getState() === 'reconnecting';
+        const logIntervalMs = isDegradedOrReconnecting ? 2000 : 10_000;
+        if (nowPerf - this.lastNetDiagLogPerfMs >= logIntervalMs) {
+          this.lastNetDiagLogPerfMs = nowPerf;
+          console.log(
+            formatNetDiagnosticLog({
+              event: 'STATS',
+              role: 'host',
+              sessionId: this.session.sessionId,
+              peerSlot,
+              state: this.primaryRecovery.getState(),
+              iceState: pc.iceConnectionState,
+              pcState: pc.connectionState,
+              rttMs,
+              lossPct: packetLossPercent,
+              videoTier: decision.toTier,
+            })
+          );
+        }
+      } catch {
+        // Ignore transient getStats failure
+      }
+      return false;
+    };
+
+    let anyChanged = false;
+    if (this.pcHost && this.primaryViewerAccountId) {
+      const changed = await samplePeer(
+        this.pcHost,
+        hostVideoEntry?.sender,
+        hostDeviceAudioEntry?.sender,
+        this.primaryAdaptiveVideo,
+        'primary',
+        1
+      );
+      if (changed) anyChanged = true;
+    }
+
+    for (const [viewerId, link] of this.extraViewerLinks.entries()) {
+      if (link.closed) continue;
+      const changed = await samplePeer(
+        link.pc,
+        link.senders.get('screenVideo'),
+        link.senders.get('deviceAudio'),
+        link.adaptiveVideo,
+        `viewer:${viewerId.slice(-6)}`,
+        link.viewer.colorSlot
+      );
+      if (changed) anyChanged = true;
+    }
+
+    if (anyChanged) {
+      this.emitChange();
     }
   }
 
@@ -1687,7 +2381,23 @@ export class ApprovedWebRtcSessionController {
           // Ignore stale/duplicate queued ICE candidates
         }
       }
-      const answer = await this.pcGuest.createAnswer();
+      const rawAnswer = await this.pcGuest.createAnswer();
+      const deviceTrackDesc = payload.activeTracks.find(
+        (t) => t.source === 'deviceAudio'
+      );
+      const answerSdp = deviceTrackDesc
+        ? configureOpusStereoForDeviceAudioSdp(rawAnswer.sdp ?? '', {
+            deviceAudioStreamIds: [
+              deviceTrackDesc.streamId,
+              STREAM_ID_BY_SOURCE.deviceAudio,
+            ],
+            maxAverageBitrate: DEVICE_AUDIO_CONFIG.targetBitrateBps,
+          })
+        : rawAnswer.sdp ?? '';
+      const answer: RTCSessionDescriptionInit = {
+        type: rawAnswer.type,
+        sdp: answerSdp,
+      };
       await this.pcGuest.setLocalDescription(answer);
       const guestSenderId =
         this.mode === 'remote' ? this.localAccountId : this.session.guestAccountId;
@@ -1841,6 +2551,23 @@ export class ApprovedWebRtcSessionController {
       } catch {
         // Ignore late ICE candidates
       }
+    } else if (payload.type === 'ice-restart-request') {
+      console.warn(
+        formatNetDiagnosticLog({
+          event: 'ICE_RESTART_ATTEMPT',
+          role: 'host',
+          sessionId: this.session.sessionId,
+          peerSlot: 1,
+          state: this.primaryRecovery.getState(),
+          iceState: this.pcHost.iceConnectionState,
+          pcState: this.pcHost.connectionState,
+          detail: `guest_requested:${payload.reason ?? 'recovery'}`,
+        })
+      );
+      if (typeof this.pcHost.restartIce === 'function') {
+        this.pcHost.restartIce();
+      }
+      void this.renegotiateHostToGuest({ iceRestart: true });
     }
   }
 
@@ -1879,10 +2606,19 @@ export class ApprovedWebRtcSessionController {
       this.latestAdvertisedTracks = activeTracks;
       const negotiationId = crypto.randomUUID();
 
-      const offer = await this.pcHost.createOffer(
+      const rawOffer = await this.pcHost.createOffer(
         options?.iceRestart ? { iceRestart: true } : undefined
       );
       if (this.closed || !this.pcHost) return;
+      const tunedOfferSdp = this.applyDeviceAudioOpusStereoToSdp(
+        this.pcHost,
+        rawOffer.sdp ?? '',
+        'primary'
+      );
+      const offer: RTCSessionDescriptionInit = {
+        type: rawOffer.type,
+        sdp: tunedOfferSdp,
+      };
 
       const waitForAnswer = new Promise<void>((resolve) => {
         const timerId = setTimeout(() => {
@@ -2234,6 +2970,13 @@ export class ApprovedWebRtcSessionController {
       if (!videoTrack) {
         return false;
       }
+      if ('contentHint' in videoTrack) {
+        try {
+          videoTrack.contentHint = 'detail';
+        } catch {
+          // Ignore unsupported contentHint assignment
+        }
+      }
 
       if (!this.pcHost) {
         videoTrack.stop();
@@ -2323,6 +3066,13 @@ export class ApprovedWebRtcSessionController {
       newVideoTrack = await this.acquireScreenVideoTrack(selectedSourceId, opSeq);
       if (!newVideoTrack) {
         return this.getSnapshot();
+      }
+      if ('contentHint' in newVideoTrack) {
+        try {
+          newVideoTrack.contentHint = 'detail';
+        } catch {
+          // Ignore unsupported contentHint assignment
+        }
       }
       if (this.closed || opSeq !== this.screenCaptureOpSeq) {
         newVideoTrack.stop();
@@ -2558,35 +3308,114 @@ export class ApprovedWebRtcSessionController {
 
       if (probe.ok) {
         const audioCtx = new AudioContext({
-          sampleRate: probe.sampleRate || 48000,
+          sampleRate: probe.sampleRate || DEVICE_AUDIO_CONFIG.sampleRate,
+          latencyHint: 'interactive',
         });
         const destination = audioCtx.createMediaStreamDestination();
-        let nextPlayTime = audioCtx.currentTime;
+        destination.channelCount = 2;
+        destination.channelCountMode = 'explicit';
+        destination.channelInterpretation = 'speakers';
+
+        let workletNode: AudioWorkletNode | null = null;
+        let nextPlayTime = audioCtx.currentTime + DEVICE_AUDIO_CONFIG.targetBufferMs / 1000;
+        const maxDriftSec = DEVICE_AUDIO_CONFIG.maxBufferMs / 1000;
+        const targetBufferSec = DEVICE_AUDIO_CONFIG.targetBufferMs / 1000;
+
+        if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+          try {
+            const workletUrl = new URL(
+              './wasapi-worklet-processor.js',
+              window.location.href
+            ).href;
+            await audioCtx.audioWorklet.addModule(workletUrl);
+            workletNode = new AudioWorkletNode(
+              audioCtx,
+              'wasapi-stereo-ring-processor',
+              {
+                numberOfInputs: 0,
+                numberOfOutputs: 1,
+                outputChannelCount: [2],
+                channelCount: 2,
+                channelCountMode: 'explicit',
+                channelInterpretation: 'speakers',
+                processorOptions: {
+                  sampleRate: audioCtx.sampleRate,
+                  targetBufferMs: DEVICE_AUDIO_CONFIG.targetBufferMs,
+                  maxBufferMs: DEVICE_AUDIO_CONFIG.maxBufferMs,
+                  capacityMs: DEVICE_AUDIO_CONFIG.ringCapacityMs,
+                },
+              }
+            );
+            workletNode.port.onmessage = (evt) => {
+              const data = evt.data as (WorkletRingStats & { type?: string }) | null;
+              if (data && data.type === 'stats') {
+                this.deviceAudioWorkletStats = {
+                  bufferMs: data.bufferMs,
+                  bufferedFrames: data.bufferedFrames,
+                  underruns: data.underruns,
+                  overruns: data.overruns,
+                  droppedDriftFrames: data.droppedDriftFrames,
+                };
+              }
+            };
+            workletNode.connect(destination);
+          } catch {
+            workletNode = null;
+          }
+        }
 
         const unsubscribe = window.elmDesktop.onWasapiAudioChunk((chunk) => {
           if (audioCtx.state === 'closed') return;
           try {
-            const binary = atob(chunk.pcmFloat32Base64);
-            const byteLen = binary.length;
-            const bytes = new Uint8Array(byteLen);
-            for (let i = 0; i < byteLen; i++) {
-              bytes[i] = binary.charCodeAt(i);
-            }
-            const floatSamples = new Float32Array(bytes.buffer);
-            if (floatSamples.length > 0) {
-              const audioBuffer = audioCtx.createBuffer(
-                1,
-                floatSamples.length,
-                chunk.sampleRate || 48000
+            const decoded = decodeWasapiChunkToFloat32(chunk);
+            if (!decoded || decoded.samples.length === 0) return;
+
+            if (workletNode) {
+              // Copy into a dedicated transferable Float32Array for zero-copy handoff to AudioWorklet
+              const transferCopy = new Float32Array(decoded.samples.length);
+              transferCopy.set(decoded.samples);
+              workletNode.port.postMessage(
+                {
+                  type: 'pcm',
+                  samples: transferCopy,
+                  channels: decoded.channels,
+                },
+                [transferCopy.buffer]
               );
-              audioBuffer.copyToChannel(floatSamples, 0);
-              const bufferSource = audioCtx.createBufferSource();
-              bufferSource.buffer = audioBuffer;
-              bufferSource.connect(destination);
-              const startAt = Math.max(audioCtx.currentTime, nextPlayTime);
-              bufferSource.start(startAt);
-              nextPlayTime = startAt + audioBuffer.duration;
+              return;
             }
+
+            // Stereo drift-clamped AudioBufferSourceNode fallback if AudioWorklet is unavailable
+            const ch = decoded.channels >= 2 ? 2 : 1;
+            const frameCount = Math.floor(decoded.samples.length / ch);
+            if (frameCount <= 0) return;
+            const audioBuffer = audioCtx.createBuffer(
+              2,
+              frameCount,
+              chunk.sampleRate || audioCtx.sampleRate
+            );
+            const leftCh = audioBuffer.getChannelData(0);
+            const rightCh = audioBuffer.getChannelData(1);
+            if (ch === 2) {
+              for (let i = 0; i < frameCount; i++) {
+                leftCh[i] = decoded.samples[i * 2];
+                rightCh[i] = decoded.samples[i * 2 + 1];
+              }
+            } else {
+              leftCh.set(decoded.samples.subarray(0, frameCount));
+              rightCh.set(decoded.samples.subarray(0, frameCount));
+            }
+            const bufferSource = audioCtx.createBufferSource();
+            bufferSource.buffer = audioBuffer;
+            bufferSource.connect(destination);
+            const now = audioCtx.currentTime;
+            if (nextPlayTime < now) {
+              nextPlayTime = now + targetBufferSec;
+            } else if (nextPlayTime - now > maxDriftSec) {
+              nextPlayTime = now + targetBufferSec;
+            }
+            bufferSource.start(nextPlayTime);
+            nextPlayTime += audioBuffer.duration;
           } catch {
             // Ignore PCM decode error
           }
@@ -2595,6 +3424,7 @@ export class ApprovedWebRtcSessionController {
         const deviceTrack = destination.stream.getAudioTracks()[0];
         if (!deviceTrack) {
           unsubscribe();
+          workletNode?.disconnect();
           await audioCtx.close();
           await window.elmDesktop.stopWasapiLoopback();
           throw new Error('Failed to create WASAPI loopback MediaStreamTrack');
@@ -2603,9 +3433,21 @@ export class ApprovedWebRtcSessionController {
         const dedicatedStream = new MediaStream([deviceTrack]);
         if (!this.pcHost) throw new Error('Host peer connection not initialized.');
         const sender = this.pcHost.addTrack(deviceTrack, dedicatedStream);
+        void this.applyDeviceAudioSenderParameters(
+          sender,
+          DEVICE_AUDIO_CONFIG.targetBitrateBps,
+          'primary'
+        );
 
         const cleanup = () => {
           unsubscribe();
+          this.deviceAudioWorkletStats = null;
+          this.deviceAudioTargetBitrateByPeer.clear();
+          try {
+            workletNode?.disconnect();
+          } catch {
+            // Ignore
+          }
           void window.elmDesktop.stopWasapiLoopback();
           if (audioCtx.state !== 'closed') {
             void audioCtx.close();
@@ -2642,10 +3484,17 @@ export class ApprovedWebRtcSessionController {
         return;
       }
 
-      // Verified Windows prototype capture path #2 fallback: Electron getDisplayMedia({ video: false, audio: true }) with loopback
+      // Verified Windows prototype capture path #2 fallback: Electron getDisplayMedia({ video: false, audio: ... })
+      // Explicitly disable voice DSP (AEC/NS/AGC) so music, videos, and system sounds stay natural & undistorted.
       const fallbackStream = await navigator.mediaDevices.getDisplayMedia({
         video: false,
-        audio: true,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+          sampleRate: DEVICE_AUDIO_CONFIG.sampleRate,
+        } as MediaTrackConstraints,
       });
 
       // Strictly guarantee zero video tracks
@@ -2664,6 +3513,11 @@ export class ApprovedWebRtcSessionController {
       const dedicatedStream = new MediaStream([loopbackTrack]);
       if (!this.pcHost) throw new Error('Host peer connection not initialized.');
       const sender = this.pcHost.addTrack(loopbackTrack, dedicatedStream);
+      void this.applyDeviceAudioSenderParameters(
+        sender,
+        DEVICE_AUDIO_CONFIG.targetBitrateBps,
+        'primary'
+      );
 
       this.hostSenders.set('deviceAudio', {
         source: 'deviceAudio',
@@ -3041,8 +3895,8 @@ export class ApprovedWebRtcSessionController {
     text: string;
     senderDisplayName?: string;
   }): Promise<EphemeralChatMessage> {
-    const trimmed = params.text.trim();
-    if (!trimmed) {
+    const preparedText = prepareChatMessageForSend(params.text);
+    if (!preparedText) {
       throw new Error('Chat message cannot be empty.');
     }
 
@@ -3079,7 +3933,7 @@ export class ApprovedWebRtcSessionController {
         params.sender
       ),
       senderColorSlot: getParticipantColorSlot(this.session, senderAccountId),
-      text: trimmed,
+      text: preparedText,
       sentAt: new Date().toISOString(),
     };
 
@@ -3575,6 +4429,16 @@ export class ApprovedWebRtcSessionController {
       this.unregisterIncomingViewerMicStream(departedId);
     }
     try {
+      this.hostLivenessChannel?.close();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.guestLivenessChannel?.close();
+    } catch {
+      // Ignore
+    }
+    try {
       this.hostDataChannel?.close();
     } catch {
       // Ignore
@@ -3644,6 +4508,7 @@ export class ApprovedWebRtcSessionController {
       viewer,
       pc,
       dc: null,
+      livenessDc: null,
       senders: new Map(),
       pendingIceCandidates: [],
       negotiationQueue: Promise.resolve(),
@@ -3652,6 +4517,8 @@ export class ApprovedWebRtcSessionController {
       incomingMicStream: null,
       lastHeartbeatPerfMs: performance.now(),
       livenessArmed: false,
+      recovery: new LinkRecoveryTracker(performance.now(), this.recoveryConfig),
+      adaptiveVideo: new AdaptiveVideoController(),
       preOpenIceRestartAttempted: false,
       iceRestartInProgress: false,
       closed: false,
@@ -3666,6 +4533,11 @@ export class ApprovedWebRtcSessionController {
         `[ELM-WEBRTC] extra-viewer-state viewer=${viewer.accountId} PC=${conn} ICE=${ice} dc=${link.dc?.readyState ?? 'none'}`
       );
       if (conn === 'failed' || ice === 'failed') {
+        if (link.livenessArmed && this.recoveryConfig.recoveryGracePeriodMs > 0) {
+          void this.runLivenessTick();
+          this.emitChange();
+          return;
+        }
         if (link.dc?.readyState !== 'open' && !link.preOpenIceRestartAttempted) {
           link.preOpenIceRestartAttempted = true;
           link.iceRestartInProgress = true;
@@ -3688,6 +4560,15 @@ export class ApprovedWebRtcSessionController {
         this.removeExtraViewerLink(viewer.accountId);
         this.emitChange();
         return;
+      }
+      if (
+        link.livenessArmed &&
+        (ice === 'disconnected' ||
+          conn === 'disconnected' ||
+          ice === 'connected' ||
+          ice === 'completed')
+      ) {
+        void this.runLivenessTick();
       }
       this.emitChange();
     };
@@ -3730,6 +4611,13 @@ export class ApprovedWebRtcSessionController {
       try {
         const sender = pc.addTrack(entry.track, entry.stream);
         link.senders.set(source, sender);
+        if (source === 'deviceAudio') {
+          void this.applyDeviceAudioSenderParameters(
+            sender,
+            DEVICE_AUDIO_CONFIG.targetBitrateBps,
+            `viewer:${viewer.accountId.slice(-6)}`
+          );
+        }
         console.log(
           `[ELM-WEBRTC] extra-viewer attached active track viewer=${viewer.accountId} source=${source} trackId=${entry.track.id}`
         );
@@ -3740,11 +4628,47 @@ export class ApprovedWebRtcSessionController {
 
     const dc = pc.createDataChannel('elm-private-chat', { ordered: true });
     link.dc = dc;
+    try {
+      const livenessDc = pc.createDataChannel('elm-liveness', {
+        ordered: false,
+        maxRetransmits: 0,
+      });
+      link.livenessDc = livenessDc;
+      livenessDc.onopen = () => {
+        if (this.closed || link.closed) return;
+        const nowPerf = performance.now();
+        link.lastHeartbeatPerfMs = nowPerf;
+        link.livenessArmed = true;
+        link.recovery.arm(nowPerf);
+      };
+      livenessDc.onmessage = (event) => {
+        if (this.closed || link.closed) return;
+        try {
+          const parsed = JSON.parse(String(event.data)) as {
+            __elmControl?: string;
+            sender?: string;
+          };
+          if (parsed && parsed.__elmControl === 'liveness-heartbeat' && parsed.sender === 'guest') {
+            const nowPerf = performance.now();
+            link.lastHeartbeatPerfMs = nowPerf;
+            link.recovery.recordHeartbeat(nowPerf);
+            if (!this.guestHeartbeatSuppressed) {
+              this.lastGuestHeartbeatPerfMs = nowPerf;
+            }
+          }
+        } catch {
+          // Ignore malformed liveness frame
+        }
+      };
+    } catch {
+      link.livenessDc = null;
+    }
     dc.onopen = () => {
       if (this.closed || link.closed) return;
       const nowPerf = performance.now();
       link.lastHeartbeatPerfMs = nowPerf;
       link.livenessArmed = true;
+      link.recovery.arm(nowPerf);
       console.log(
         `[ELM-WEBRTC] extra-viewer.dc.onopen viewer=${viewer.accountId} activeTracks=${this.hostSenders.size}`
       );
@@ -3820,11 +4744,18 @@ export class ApprovedWebRtcSessionController {
         if (parsed.sender === 'guest') {
           const nowPerf = performance.now();
           link.lastHeartbeatPerfMs = nowPerf;
+          link.recovery.recordHeartbeat(nowPerf);
           if (!this.guestHeartbeatSuppressed) {
             this.lastGuestHeartbeatPerfMs = nowPerf;
           }
         }
         return;
+      }
+
+      if (parsed && parsed.__elmControl !== 'teardown-notice') {
+        const nowPerf = performance.now();
+        link.lastHeartbeatPerfMs = nowPerf;
+        link.recovery.recordHeartbeat(nowPerf);
       }
 
       if (parsed && parsed.__elmControl === 'teardown-notice') {
@@ -3945,8 +4876,14 @@ export class ApprovedWebRtcSessionController {
     const link = this.extraViewerLinks.get(viewerAccountId);
     if (!link) return;
     link.closed = true;
+    link.recovery.markEnded();
     this.extraViewerLinks.delete(viewerAccountId);
     this.unregisterIncomingViewerMicStream(viewerAccountId);
+    try {
+      link.livenessDc?.close();
+    } catch {
+      // Ignore
+    }
     try {
       link.dc?.close();
     } catch {
@@ -3968,10 +4905,20 @@ export class ApprovedWebRtcSessionController {
       if (this.closed || link.closed) return;
       try {
         const activeTracks = this.buildActiveTrackDescriptors();
-        const offer = await link.pc.createOffer(
+        const rawOffer = await link.pc.createOffer(
           options?.iceRestart ? { iceRestart: true } : undefined
         );
         if (this.closed || link.closed) return;
+        const peerKey = `viewer:${link.viewer.accountId.slice(-6)}`;
+        const tunedSdp = this.applyDeviceAudioOpusStereoToSdp(
+          link.pc,
+          rawOffer.sdp ?? '',
+          peerKey
+        );
+        const offer: RTCSessionDescriptionInit = {
+          type: rawOffer.type,
+          sdp: tunedSdp,
+        };
         await link.pc.setLocalDescription(offer);
         console.log(
           `[ELM-WEBRTC] host-send-offer-to-extra viewer=${link.viewer.accountId} activeTracks=${activeTracks.length} iceRestart=${Boolean(options?.iceRestart)}`
@@ -4022,6 +4969,13 @@ export class ApprovedWebRtcSessionController {
             try {
               const sender = link.pc.addTrack(hostEntry.track, hostEntry.stream);
               link.senders.set(source, sender);
+              if (source === 'deviceAudio') {
+                void this.applyDeviceAudioSenderParameters(
+                  sender,
+                  DEVICE_AUDIO_CONFIG.targetBitrateBps,
+                  `viewer:${link.viewer.accountId.slice(-6)}`
+                );
+              }
               needsRenegotiation = true;
             } catch {
               // Ignore
@@ -4115,6 +5069,23 @@ export class ApprovedWebRtcSessionController {
         return;
       }
       await link.pc.addIceCandidate(candidateInit).catch(() => undefined);
+    } else if (payload.type === 'ice-restart-request') {
+      console.warn(
+        formatNetDiagnosticLog({
+          event: 'ICE_RESTART_ATTEMPT',
+          role: 'host',
+          sessionId: this.session.sessionId,
+          peerSlot: link.viewer.colorSlot,
+          state: link.recovery.getState(),
+          iceState: link.pc.iceConnectionState,
+          pcState: link.pc.connectionState,
+          detail: `viewer_requested:${payload.reason ?? 'recovery'}`,
+        })
+      );
+      if (typeof link.pc.restartIce === 'function') {
+        link.pc.restartIce();
+      }
+      void this.renegotiateExtraViewer(link, { iceRestart: true });
     }
   }
 
@@ -4246,10 +5217,27 @@ export class ApprovedWebRtcSessionController {
     const dcForMeta =
       this.mode === 'remote' ? activeDc : this.hostDataChannel;
 
+    const nowPerf = performance.now();
+    const transportHealthState: TransportHealthState = this.closed
+      ? 'ended'
+      : this.mode === 'remote'
+      ? this.primaryRecovery.getState()
+      : dcState === 'open'
+      ? 'connected'
+      : 'connecting';
+    const reconnectingRemainingMs =
+      transportHealthState === 'reconnecting'
+        ? this.primaryRecovery.getRemainingGraceMs(nowPerf)
+        : 0;
+
     return {
       sessionId: this.session.sessionId,
       connectionState: primaryPc?.connectionState ?? 'closed',
       iceConnectionState: primaryPc?.iceConnectionState ?? 'closed',
+      transportHealthState,
+      reconnectingRemainingMs,
+      videoQualityTier: this.primaryAdaptiveVideo.getTier(),
+      iceRestartsAttempted: this.primaryRecovery.getIceRestartsAttempted(),
       dataChannelState: dcState,
       dataChannelOrdered: dcForMeta?.ordered ?? null,
       dataChannelReliable:
@@ -4432,6 +5420,10 @@ export class ApprovedWebRtcSessionController {
       jitterMs,
       freezeCount,
       rttMs,
+      deviceAudioBufferMs: this.deviceAudioWorkletStats?.bufferMs ?? null,
+      deviceAudioUnderruns: this.deviceAudioWorkletStats?.underruns ?? null,
+      deviceAudioTargetBitrateBps:
+        this.deviceAudioTargetBitrateByPeer.get('primary') ?? null,
       isLoopback: Boolean(this.pcHost && this.pcGuest),
     };
 
@@ -4503,6 +5495,7 @@ export class ApprovedWebRtcSessionController {
 
     const startPerf = options?.detectionStartedAtMs ?? performance.now();
     this.closed = true;
+    this.primaryRecovery.markEnded();
     this.stopLivenessMonitor();
     if (this.diagnosticsTimerId) {
       clearInterval(this.diagnosticsTimerId);
@@ -4605,6 +5598,16 @@ export class ApprovedWebRtcSessionController {
     if (this.signalPollTimerId !== null) {
       clearInterval(this.signalPollTimerId);
       this.signalPollTimerId = null;
+    }
+    try {
+      this.hostLivenessChannel?.close();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.guestLivenessChannel?.close();
+    } catch {
+      // Ignore
     }
     try {
       this.hostDataChannel?.close();

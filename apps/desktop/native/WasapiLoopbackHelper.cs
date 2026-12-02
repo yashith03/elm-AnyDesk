@@ -152,10 +152,38 @@ namespace ElmAnyDesk.Native
         private const uint AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000;
         private const uint AUDCLNT_BUFFERFLAGS_SILENT = 0x2;
         private const uint CLSCTX_ALL = 23;
+        private const ushort WAVE_FORMAT_PCM = 1;
+        private const ushort WAVE_FORMAT_IEEE_FLOAT = 3;
+        private const ushort WAVE_FORMAT_EXTENSIBLE = 0xFFFE;
+        private static readonly Guid KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = new Guid("00000003-0000-0010-8000-00aa00389b71");
 
         private static Guid IID_IAudioClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
         private static Guid IID_IAudioCaptureClient = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
         private static Guid IID_IAudioRenderClient = new Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
+
+        // Transparent soft-knee limiter: bit-exact up to 0.92, smoothly asymptotes below 0.98
+        private static float SoftLimit(float x)
+        {
+            float abs = Math.Abs(x);
+            if (abs <= 0.92f) return x;
+            float excess = abs - 0.92f;
+            float limited = 0.92f + 0.06f * (float)Math.Tanh(excess / 0.06f);
+            return x < 0.0f ? -limited : limited;
+        }
+
+        private static bool IsFloatFormat(IntPtr mixFormatPtr, WAVEFORMATEX fmt)
+        {
+            if (fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+            if (fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22)
+            {
+                byte[] guidBytes = new byte[16];
+                // WAVEFORMATEXTENSIBLE: SubFormat starts at offset 24 (18 bytes WAVEFORMATEX + 2 wValidBitsPerSample + 4 dwChannelMask)
+                Marshal.Copy(new IntPtr(mixFormatPtr.ToInt64() + 24), guidBytes, 0, 16);
+                Guid subFormat = new Guid(guidBytes);
+                return subFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+            }
+            return false;
+        }
 
         [STAThread]
         public static int Main(string[] args)
@@ -163,12 +191,14 @@ namespace ElmAnyDesk.Native
             Console.OutputEncoding = Encoding.UTF8;
             bool probeOnly = false;
             bool playTestTone = false;
+            bool binaryChunks = false;
             int durationMs = 0;
 
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--probe") probeOnly = true;
                 else if (args[i] == "--play-test-tone") playTestTone = true;
+                else if (args[i] == "--binary-chunks") binaryChunks = true;
                 else if (args[i] == "--duration-ms" && i + 1 < args.Length)
                 {
                     int.TryParse(args[++i], out durationMs);
@@ -221,11 +251,11 @@ namespace ElmAnyDesk.Native
                     return 0;
                 }
 
-                // Initialize WASAPI Loopback Capture Client (100ms buffer = 1,000,000 hns)
+                // Initialize WASAPI Loopback Capture Client (50ms buffer = 500,000 hns for lower latency)
                 hr = audioClient.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    1000000,
+                    500000,
                     0,
                     mixFormatPtr,
                     IntPtr.Zero
@@ -279,25 +309,41 @@ namespace ElmAnyDesk.Native
                     return 1;
                 }
 
+                int channels = Math.Max(1, (int)fmt.nChannels);
+                int bytesPerSample = Math.Max(2, fmt.wBitsPerSample / 8);
+                int sampleRate = (int)fmt.nSamplesPerSec;
+                bool isFloat = IsFloatFormat(mixFormatPtr, fmt);
+                const int outputChannels = 2;
+
                 Console.WriteLine(
                     "{\"type\":\"started\",\"endpointId\":\"" + EscapeJson(endpointId ?? "") +
                     "\",\"sampleRate\":" + fmt.nSamplesPerSec +
-                    ",\"channels\":" + fmt.nChannels +
+                    ",\"channels\":" + outputChannels +
+                    ",\"sourceChannels\":" + channels +
                     ",\"bitsPerSample\":" + fmt.wBitsPerSample +
+                    ",\"isFloat\":" + (isFloat ? "true" : "false") +
+                    ",\"binaryChunks\":" + (binaryChunks ? "true" : "false") +
                     ",\"playTestTone\":" + (playTestTone ? "true" : "false") + "}"
                 );
                 Console.Out.Flush();
 
-                int channels = Math.Max(1, (int)fmt.nChannels);
-                int bytesPerSample = Math.Max(2, fmt.wBitsPerSample / 8);
-                int sampleRate = (int)fmt.nSamplesPerSec;
+                Stream rawStdout = Console.OpenStandardOutput();
 
-                // Downsample/chunk accumulator for mono float32 frames sent to Renderer
-                const int targetChunkFrames = 960; // 20ms at 48kHz
-                float[] monoChunk = new float[targetChunkFrames];
-                int monoChunkIndex = 0;
-                double sumSquares = 0.0;
+                // Stereo interleaved float32 chunk accumulator (20ms at endpoint sampleRate, e.g. 960 frames @ 48kHz)
+                int targetChunkFrames = Math.Max(128, (sampleRate * 20) / 1000);
+                float[] stereoChunk = new float[targetChunkFrames * outputChannels];
+                byte[] binaryFrame = new byte[24 + (targetChunkFrames * outputChannels * 4)];
+                // Magic header: 'ELMA'
+                binaryFrame[0] = (byte)'E';
+                binaryFrame[1] = (byte)'L';
+                binaryFrame[2] = (byte)'M';
+                binaryFrame[3] = (byte)'A';
+
+                int chunkFrameIndex = 0;
+                double sumSquaresL = 0.0;
+                double sumSquaresR = 0.0;
                 float peak = 0.0f;
+                double tonePhaseRight = 0.0;
 
                 DateTime startTime = DateTime.UtcNow;
 
@@ -308,8 +354,8 @@ namespace ElmAnyDesk.Native
                         break;
                     }
 
-                    // Feed render client (either audible 440Hz harmonic chime if playTestTone is true, or silent keepalive)
-                    if (renderAudioClient != null && renderClient != null && bytesPerSample == 4)
+                    // Feed render client (stereo 440Hz Left / 660Hz Right chime when playTestTone is true, or silent keepalive)
+                    if (renderAudioClient != null && renderClient != null && isFloat && bytesPerSample == 4)
                     {
                         uint padding;
                         if (renderAudioClient.GetCurrentPadding(out padding) == 0)
@@ -322,15 +368,19 @@ namespace ElmAnyDesk.Native
                                 if (renderClient.GetBuffer(toWrite, out renderBuf) == 0 && renderBuf != IntPtr.Zero)
                                 {
                                     float[] tempRender = new float[toWrite * channels];
-                                    double phaseInc = 2.0 * Math.PI * 440.0 / sampleRate;
+                                    double phaseIncL = 2.0 * Math.PI * 440.0 / sampleRate;
+                                    double phaseIncR = 2.0 * Math.PI * 660.0 / sampleRate;
                                     for (int f = 0; f < toWrite; f++)
                                     {
-                                        float sample = playTestTone ? (float)(Math.Sin(tonePhase) * 0.18) : 0.0f;
-                                        tonePhase += phaseInc;
+                                        float sampleL = playTestTone ? (float)(Math.Sin(tonePhase) * 0.18) : 0.0f;
+                                        float sampleR = playTestTone ? (float)(Math.Sin(tonePhaseRight) * 0.18) : 0.0f;
+                                        tonePhase += phaseIncL;
+                                        tonePhaseRight += phaseIncR;
                                         if (tonePhase > 2.0 * Math.PI) tonePhase -= 2.0 * Math.PI;
+                                        if (tonePhaseRight > 2.0 * Math.PI) tonePhaseRight -= 2.0 * Math.PI;
                                         for (int c = 0; c < channels; c++)
                                         {
-                                            tempRender[f * channels + c] = sample;
+                                            tempRender[f * channels + c] = (c == 0) ? sampleL : (c == 1 ? sampleR : 0.0f);
                                         }
                                     }
                                     Marshal.Copy(tempRender, 0, renderBuf, tempRender.Length);
@@ -361,47 +411,132 @@ namespace ElmAnyDesk.Native
                         if (numFrames > 0)
                         {
                             float[] packetFloats = new float[totalSamples];
-                            if (!isSilent && bytesPerSample == 4 && dataPtr != IntPtr.Zero)
+                            if (!isSilent && dataPtr != IntPtr.Zero)
                             {
-                                Marshal.Copy(dataPtr, packetFloats, 0, totalSamples);
+                                if (isFloat && bytesPerSample == 4)
+                                {
+                                    Marshal.Copy(dataPtr, packetFloats, 0, totalSamples);
+                                }
+                                else if (bytesPerSample == 2)
+                                {
+                                    short[] pcm16 = new short[totalSamples];
+                                    Marshal.Copy(dataPtr, pcm16, 0, totalSamples);
+                                    for (int i = 0; i < totalSamples; i++)
+                                    {
+                                        packetFloats[i] = pcm16[i] / 32768.0f;
+                                    }
+                                }
+                                else if (bytesPerSample == 3)
+                                {
+                                    byte[] pcm24 = new byte[totalSamples * 3];
+                                    Marshal.Copy(dataPtr, pcm24, 0, pcm24.Length);
+                                    for (int i = 0; i < totalSamples; i++)
+                                    {
+                                        int b0 = pcm24[i * 3];
+                                        int b1 = pcm24[i * 3 + 1];
+                                        int b2 = (sbyte)pcm24[i * 3 + 2];
+                                        int val = (b2 << 16) | (b1 << 8) | b0;
+                                        packetFloats[i] = val / 8388608.0f;
+                                    }
+                                }
+                                else if (!isFloat && bytesPerSample == 4)
+                                {
+                                    int[] pcm32 = new int[totalSamples];
+                                    Marshal.Copy(dataPtr, pcm32, 0, totalSamples);
+                                    for (int i = 0; i < totalSamples; i++)
+                                    {
+                                        packetFloats[i] = (float)(pcm32[i] / 2147483648.0);
+                                    }
+                                }
                             }
 
                             for (int f = 0; f < numFrames; f++)
                             {
-                                float mono = 0.0f;
+                                float left = 0.0f;
+                                float right = 0.0f;
                                 if (!isSilent)
                                 {
                                     int baseIdx = f * channels;
-                                    for (int c = 0; c < channels; c++)
+                                    if (channels == 1)
                                     {
-                                        mono += packetFloats[baseIdx + c];
+                                        left = packetFloats[baseIdx];
+                                        right = left;
                                     }
-                                    mono /= channels;
+                                    else if (channels == 2)
+                                    {
+                                        left = packetFloats[baseIdx];
+                                        right = packetFloats[baseIdx + 1];
+                                    }
+                                    else
+                                    {
+                                        // ITU-R BS.775 stereo folddown for 5.1/7.1 endpoints (FL, FR, FC, LFE, BL, BR, [SL, SR])
+                                        float fl = packetFloats[baseIdx];
+                                        float fr = packetFloats[baseIdx + 1];
+                                        float fc = channels > 2 ? packetFloats[baseIdx + 2] : 0.0f;
+                                        float bl = channels > 4 ? packetFloats[baseIdx + 4] : 0.0f;
+                                        float br = channels > 5 ? packetFloats[baseIdx + 5] : 0.0f;
+                                        float sl = channels > 6 ? packetFloats[baseIdx + 6] : 0.0f;
+                                        float sr = channels > 7 ? packetFloats[baseIdx + 7] : 0.0f;
+                                        left = fl + 0.70710678f * fc + 0.70710678f * (bl + sl);
+                                        right = fr + 0.70710678f * fc + 0.70710678f * (br + sr);
+                                    }
                                 }
 
-                                float abs = Math.Abs(mono);
-                                if (abs > peak) peak = abs;
-                                sumSquares += (double)mono * mono;
+                                left = SoftLimit(left);
+                                right = SoftLimit(right);
 
-                                monoChunk[monoChunkIndex++] = mono;
-                                if (monoChunkIndex >= targetChunkFrames)
+                                float absL = Math.Abs(left);
+                                float absR = Math.Abs(right);
+                                if (absL > peak) peak = absL;
+                                if (absR > peak) peak = absR;
+                                sumSquaresL += (double)left * left;
+                                sumSquaresR += (double)right * right;
+
+                                int outIdx = chunkFrameIndex * outputChannels;
+                                stereoChunk[outIdx] = left;
+                                stereoChunk[outIdx + 1] = right;
+                                chunkFrameIndex++;
+
+                                if (chunkFrameIndex >= targetChunkFrames)
                                 {
-                                    double rms = Math.Sqrt(sumSquares / targetChunkFrames);
-                                    byte[] rawBytes = new byte[targetChunkFrames * 4];
-                                    Buffer.BlockCopy(monoChunk, 0, rawBytes, 0, rawBytes.Length);
-                                    string b64 = Convert.ToBase64String(rawBytes);
+                                    float rmsL = (float)Math.Sqrt(sumSquaresL / targetChunkFrames);
+                                    float rmsR = (float)Math.Sqrt(sumSquaresR / targetChunkFrames);
+                                    float rms = (float)Math.Sqrt((sumSquaresL + sumSquaresR) / (targetChunkFrames * 2));
 
-                                    Console.WriteLine(
-                                        "{\"type\":\"chunk\",\"sampleRate\":" + sampleRate +
-                                        ",\"frames\":" + targetChunkFrames +
-                                        ",\"rms\":" + rms.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) +
-                                        ",\"peak\":" + peak.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) +
-                                        ",\"pcmFloat32Base64\":\"" + b64 + "\"}"
-                                    );
-                                    Console.Out.Flush();
+                                    if (binaryChunks)
+                                    {
+                                        Buffer.BlockCopy(BitConverter.GetBytes((uint)sampleRate), 0, binaryFrame, 4, 4);
+                                        Buffer.BlockCopy(BitConverter.GetBytes((ushort)outputChannels), 0, binaryFrame, 8, 2);
+                                        Buffer.BlockCopy(BitConverter.GetBytes((ushort)targetChunkFrames), 0, binaryFrame, 10, 2);
+                                        Buffer.BlockCopy(BitConverter.GetBytes(rmsL), 0, binaryFrame, 12, 4);
+                                        Buffer.BlockCopy(BitConverter.GetBytes(rmsR), 0, binaryFrame, 16, 4);
+                                        Buffer.BlockCopy(BitConverter.GetBytes(peak), 0, binaryFrame, 20, 4);
+                                        Buffer.BlockCopy(stereoChunk, 0, binaryFrame, 24, targetChunkFrames * outputChannels * 4);
+                                        rawStdout.Write(binaryFrame, 0, binaryFrame.Length);
+                                        rawStdout.Flush();
+                                    }
+                                    else
+                                    {
+                                        byte[] rawBytes = new byte[targetChunkFrames * outputChannels * 4];
+                                        Buffer.BlockCopy(stereoChunk, 0, rawBytes, 0, rawBytes.Length);
+                                        string b64 = Convert.ToBase64String(rawBytes);
 
-                                    monoChunkIndex = 0;
-                                    sumSquares = 0.0;
+                                        Console.WriteLine(
+                                            "{\"type\":\"chunk\",\"sampleRate\":" + sampleRate +
+                                            ",\"channels\":" + outputChannels +
+                                            ",\"frames\":" + targetChunkFrames +
+                                            ",\"rms\":" + rms.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) +
+                                            ",\"rmsLeft\":" + rmsL.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) +
+                                            ",\"rmsRight\":" + rmsR.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) +
+                                            ",\"peak\":" + peak.ToString("F6", System.Globalization.CultureInfo.InvariantCulture) +
+                                            ",\"pcmFloat32Base64\":\"" + b64 + "\"}"
+                                        );
+                                        Console.Out.Flush();
+                                    }
+
+                                    chunkFrameIndex = 0;
+                                    sumSquaresL = 0.0;
+                                    sumSquaresR = 0.0;
                                     peak = 0.0f;
                                 }
                             }
@@ -412,7 +547,7 @@ namespace ElmAnyDesk.Native
                         if (hr != 0) break;
                     }
 
-                    Thread.Sleep(12);
+                    Thread.Sleep(5);
                 }
 
                 audioClient.Stop();

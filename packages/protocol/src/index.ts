@@ -28,6 +28,35 @@ export const DEFAULT_LIVENESS_CONFIG = Object.freeze({
 });
 
 /**
+ * Configurable network resilience & recovery policy (STUN-only zero-bill pilot).
+ * - P2P heartbeats run every 2s over a dedicated unordered DataChannel ('elm-liveness').
+ * - Entering 'reconnecting' occurs after 6s of heartbeat silence or confirmed ICE disruption.
+ * - Sessions survive transient drops up to the 45s recovery grace period before terminal teardown.
+ */
+export interface NetworkRecoveryConfig {
+  readonly heartbeatIntervalMs: number;
+  readonly reconnectingThresholdMs: number;
+  readonly recoveryGracePeriodMs: number;
+  readonly iceRestartBackoffMs: readonly number[];
+}
+
+export const DEFAULT_RECOVERY_CONFIG: NetworkRecoveryConfig = Object.freeze({
+  heartbeatIntervalMs: 2000,
+  reconnectingThresholdMs: 6000,
+  recoveryGracePeriodMs: 45_000,
+  iceRestartBackoffMs: Object.freeze([1000, 6000, 15_000, 28_000] as const),
+});
+
+export type TransportHealthState =
+  | 'connecting'
+  | 'connected'
+  | 'degraded'
+  | 'reconnecting'
+  | 'ended';
+
+export type VideoQualityTier = 0 | 1 | 2 | 3;
+
+/**
  * Server-owned connection request deadline (120 seconds).
  * Does not apply once a request is accepted and a session starts.
  */
@@ -39,6 +68,7 @@ export const INVITE_TIMEOUT_MS = 120_000 as const;
  */
 export const PRESENCE_HEARTBEAT_INTERVAL_MS = 10_000 as const;
 export const PRESENCE_STALE_TIMEOUT_MS = 30_000 as const;
+export const PRESENCE_SESSION_GRACE_TIMEOUT_MS = 60_000 as const;
 export const PRESENCE_LOOKUP_MAX_BATCH_SIZE = 50 as const;
 export const PRESENCE_LOOKUP_RATE_LIMIT_MAX_REQUESTS = 30 as const;
 export const PRESENCE_LOOKUP_RATE_LIMIT_WINDOW_MS = 60_000 as const;
@@ -371,6 +401,11 @@ export type WebRtcSignalPayload =
           { readonly status: MediaSourceStatusKind; readonly message: string }
         >
       >;
+    }
+  | {
+      readonly type: 'ice-restart-request';
+      readonly reason?: string;
+      readonly requestedAt?: string;
     }
   | {
       readonly type: 'teardown';

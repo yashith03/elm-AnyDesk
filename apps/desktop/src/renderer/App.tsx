@@ -23,8 +23,10 @@ import {
   HostSourcePickerPopup,
   PrivateChatPopupWindow,
 } from './HostOverlayWindows';
+import { ScriptPopupWindow } from './ScriptPopupWindow';
 import type { ThemeMode, ThemeStateSnapshot } from '../shared/theme';
 import {
+  extractClipboardImageFromPaste,
   MAX_CHAT_IMAGE_BYTES,
   SUPPORTED_CHAT_IMAGE_MIME_TYPES,
   validateChatImageAttachment,
@@ -33,6 +35,11 @@ import {
   getChatBubbleColors,
   resolveChatBubbleColorSlot,
 } from '../shared/chat-colors';
+import {
+  computeChatTextareaHeightPx,
+  prepareChatMessageForSend,
+  shouldSubmitChatComposerKeyDown,
+} from '../shared/chat-multiline';
 import { formatIncomingRequestHeadline } from '../shared/incoming-request';
 import {
   buildOutgoingPeerContactCard,
@@ -299,6 +306,16 @@ export function App(): React.ReactElement {
   const [volatileChatState, setVolatileChatState] =
     useState<VolatileSessionUiState | null>(null);
   const [chatInputText, setChatInputText] = useState<string>('');
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = chatTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const { heightPx, overflowY } = computeChatTextareaHeightPx(el.scrollHeight);
+    el.style.height = `${heightPx}px`;
+    el.style.overflowY = overflowY;
+  }, [chatInputText]);
 
   // Guest B media element refs for local playback (and Host A playback of Viewer mic)
   const guestVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -470,7 +487,8 @@ export function App(): React.ReactElement {
             meta.windowRole === 'host-toolbar' ||
             meta.windowRole === 'host-source-picker' ||
             meta.windowRole === 'host-settings' ||
-            meta.windowRole === 'chat';
+            meta.windowRole === 'chat' ||
+            meta.windowRole === 'script';
           if (isOverlayRole) {
             document.documentElement.dataset.overlayWindow = 'true';
           } else {
@@ -1753,6 +1771,9 @@ export function App(): React.ReactElement {
       peerDisplayName: snapshot.activeSession.guestDisplayName,
       connectionState: webrtcSnap.connectionState,
       iceConnectionState: webrtcSnap.iceConnectionState,
+      transportHealthState: webrtcSnap.transportHealthState,
+      reconnectingRemainingMs: webrtcSnap.reconnectingRemainingMs,
+      videoQualityTier: webrtcSnap.videoQualityTier,
       dataChannelState: webrtcSnap.dataChannelState,
       hostMediaState: webrtcSnap.hostMediaState,
       hostMicMutedLocally: webrtcSnap.hostMicMutedLocally,
@@ -2010,13 +2031,8 @@ export function App(): React.ReactElement {
     );
   };
 
-  const handleAttachInMemoryImage = (
-    e: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+  const stageInMemoryImageFile = (file: File, displayNameOverride?: string) => {
     setChatAttachmentError(null);
-    if (!file) return;
     const normalizedMime = file.type.trim().toLowerCase();
     if (
       !(SUPPORTED_CHAT_IMAGE_MIME_TYPES as readonly string[]).includes(
@@ -2056,7 +2072,7 @@ export function App(): React.ReactElement {
         return;
       }
       setPendingImageDataUrl(reader.result);
-      setPendingImageName(file.name);
+      setPendingImageName(displayNameOverride || file.name || 'pasted-image.png');
       setPendingImageMimeType(normalizedMime);
       setPendingImageByteLength(file.size);
     };
@@ -2066,6 +2082,30 @@ export function App(): React.ReactElement {
       setErrorMessage(msg);
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleAttachInMemoryImage = (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    stageInMemoryImageFile(file);
+  };
+
+  const handleChatPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const extracted = extractClipboardImageFromPaste<File>(e.clipboardData);
+    if (extracted.kind === 'unsupported_image') {
+      e.preventDefault();
+      const msg = `Unsupported image type "${extracted.mimeType}". Supported types: PNG, JPEG, WEBP, GIF.`;
+      setChatAttachmentError(msg);
+      setErrorMessage(msg);
+      return;
+    }
+    if (extracted.kind === 'image') {
+      e.preventDefault();
+      stageInMemoryImageFile(extracted.file, extracted.suggestedName);
+    }
   };
 
   const handleCopyFriendCode = async () => {
@@ -2601,7 +2641,7 @@ export function App(): React.ReactElement {
   const handleSendChatFromAnyWindow = async (e: React.FormEvent) => {
     e.preventDefault();
     setChatAttachmentError(null);
-    const rawText = chatInputText.trim();
+    const rawText = prepareChatMessageForSend(chatInputText);
     const imageUrl = pendingImageDataUrl;
     const imageName = pendingImageName;
     const imageMime = pendingImageMimeType;
@@ -2609,7 +2649,7 @@ export function App(): React.ReactElement {
     if (!rawText && !imageUrl) return;
 
     const text =
-      rawText || `[In-memory image: ${imageName ?? 'image'}]`;
+      rawText ?? `[In-memory image: ${imageName ?? 'image'}]`;
 
     const ctrl = webrtcControllerRef.current;
     if (!ctrl) {
@@ -2791,6 +2831,15 @@ export function App(): React.ReactElement {
         appearance={hostOverlayState?.appearance ?? panelAppearance}
         themeState={themeState}
         onToggleTheme={() => void handleToggleTheme()}
+      />
+    );
+  }
+
+  if (metadata.windowRole === 'script') {
+    return (
+      <ScriptPopupWindow
+        appearance={hostOverlayState?.appearance ?? panelAppearance}
+        themeState={themeState}
       />
     );
   }
@@ -3545,7 +3594,13 @@ export function App(): React.ReactElement {
                       className={`presence-pill ${transportStatus?.tone ?? 'pending'}`}
                       data-testid="floating-transport-status"
                     >
-                      {transportStatus?.label ?? 'Connecting'}
+                      {transportStatus?.label === 'Reconnecting' &&
+                      transportStatus.reconnectingCountdownSec
+                        ? `Reconnecting (${transportStatus.reconnectingCountdownSec}s)`
+                        : transportStatus?.label === 'Connected' &&
+                            transportStatus.isLowBandwidth
+                          ? 'Low Bandwidth'
+                          : transportStatus?.label ?? 'Connecting'}
                     </span>
 
                         <button
@@ -3598,6 +3653,37 @@ export function App(): React.ReactElement {
                           aria-hidden="true"
                         />
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="floating-script-toggle"
+                      className={
+                        hostOverlayState?.scriptOpen
+                          ? 'toolbar-icon-btn active'
+                          : 'toolbar-icon-btn'
+                      }
+                      aria-expanded={Boolean(hostOverlayState?.scriptOpen)}
+                      aria-label="Script viewer"
+                      onClick={() => void window.elmDesktop.toggleScriptWindow()}
+                    >
+                      <svg
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <polyline points="14 2 14 8 20 8" />
+                        <line x1="16" y1="13" x2="8" y2="13" />
+                        <line x1="16" y1="17" x2="8" y2="17" />
+                        <line x1="10" y1="9" x2="8" y2="9" />
+                      </svg>
                     </button>
 
                     <button
@@ -4091,12 +4177,29 @@ export function App(): React.ReactElement {
                         >
                           Attach Image
                         </button>
-                        <input
-                          type="text"
+                        <textarea
+                          ref={chatTextareaRef}
+                          rows={1}
                           className="code-input chat-text-input"
                           placeholder="Type a message..."
                           value={chatInputText}
                           onChange={(e) => setChatInputText(e.target.value)}
+                          onPaste={handleChatPaste}
+                          onKeyDown={(e) => {
+                            if (
+                              shouldSubmitChatComposerKeyDown({
+                                key: e.key,
+                                shiftKey: e.shiftKey,
+                                isComposing: e.nativeEvent.isComposing,
+                                ctrlKey: e.ctrlKey,
+                                altKey: e.altKey,
+                                metaKey: e.metaKey,
+                              })
+                            ) {
+                              e.preventDefault();
+                              e.currentTarget.form?.requestSubmit();
+                            }
+                          }}
                         />
                         <button type="submit" className="primary-btn">
                           Send
@@ -4194,6 +4297,45 @@ export function App(): React.ReactElement {
                           onChange={(e) =>
                             updateViewerAppearance({
                               chatBgOpacity: Number(e.target.value),
+                            })
+                          }
+                        />
+                      </label>
+
+                      <label className="sidebar-slider">
+                        <span>
+                          Script Opacity:{' '}
+                          {Math.round(panelAppearance.scriptBgOpacity * 100)}%
+                        </span>
+                        <input
+                          type="range"
+                          data-testid="settings-script-opacity-slider"
+                          min={0.35}
+                          max={1}
+                          step={0.05}
+                          value={panelAppearance.scriptBgOpacity}
+                          onChange={(e) =>
+                            updateViewerAppearance({
+                              scriptBgOpacity: Number(e.target.value),
+                            })
+                          }
+                        />
+                      </label>
+
+                      <label className="sidebar-slider">
+                        <span>
+                          Script Text Size: {panelAppearance.scriptTextSizePx}px
+                        </span>
+                        <input
+                          type="range"
+                          data-testid="settings-script-text-size-slider"
+                          min={14}
+                          max={48}
+                          step={1}
+                          value={panelAppearance.scriptTextSizePx}
+                          onChange={(e) =>
+                            updateViewerAppearance({
+                              scriptTextSizePx: Number(e.target.value),
                             })
                           }
                         />

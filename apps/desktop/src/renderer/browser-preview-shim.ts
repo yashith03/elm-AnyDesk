@@ -17,6 +17,11 @@ import type {
 } from '../shared/bridge';
 import type { CaptureProtectionState } from '../shared/capture-protection';
 import {
+  createDefaultScriptsCollectionState,
+  sanitizeScriptsCollectionState,
+  type ScriptsCollectionState,
+} from '../shared/scripts';
+import {
   DEFAULT_FLOATING_PANEL_APPEARANCE,
   sanitizeFloatingPanelAppearance,
   type FloatingPanelAppearance,
@@ -178,6 +183,7 @@ export function installBrowserPreviewBridgeIfNeeded(): void {
       main: true,
       hostToolbar: false,
       chat: false,
+      script: false,
       sourcePicker: false,
       settings: false,
     },
@@ -464,6 +470,15 @@ export function installBrowserPreviewBridgeIfNeeded(): void {
     toggleHostSourcePickerPopup: async () => ({ open: false }),
     toggleHostSettingsPopup: async () => ({ open: false }),
     closeSeparateChatWindow: async () => ({ closed: false }),
+    toggleScriptWindow: async () => ({ open: false }),
+    closeScriptWindow: async () => ({ closed: false }),
+    getScriptsState: async (): Promise<ScriptsCollectionState> =>
+      createDefaultScriptsCollectionState(),
+    saveScriptsState: async (
+      nextState: ScriptsCollectionState
+    ): Promise<ScriptsCollectionState> =>
+      sanitizeScriptsCollectionState(nextState),
+    onScriptsUpdated: () => () => {},
     restoreAndFocusMainWindow: async () => {},
     getFloatingAppearance: async () => previewAppearance,
     setFloatingAppearance: async (patch) => {

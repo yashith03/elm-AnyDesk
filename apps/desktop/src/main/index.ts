@@ -47,6 +47,8 @@ import {
   CaptureProtectionController,
   type ProtectedWindowRegistry,
 } from './capture-protection';
+import { LocalScriptStore } from './script-store';
+import type { ScriptsCollectionState } from '../shared/scripts';
 import { Win11TaskbarDwmController } from './win11-dwm';
 import { WasapiLoopbackManager } from './wasapi-loopback';
 
@@ -63,16 +65,27 @@ if (
 
 let mainWindow: BrowserWindow | null = null;
 let chatWindow: BrowserWindow | null = null;
+let scriptWindow: BrowserWindow | null = null;
 let hostToolbarWindow: BrowserWindow | null = null;
 let sourcePickerWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let taskbarDwmController: Win11TaskbarDwmController | null = null;
 let authInviteController: DesktopAuthAndInviteController | null = null;
+let localScriptStore: LocalScriptStore | null = null;
 let lastHostToolbarBounds: Electron.Rectangle | null = null;
 let lastSourcePickerClosedAt = 0;
 let lastSettingsClosedAt = 0;
 const wasapiManager = new WasapiLoopbackManager();
 const captureProtection = new CaptureProtectionController();
+
+function getLocalScriptStore(): LocalScriptStore {
+  if (!localScriptStore) {
+    localScriptStore = new LocalScriptStore(
+      path.join(app.getPath('userData'), 'elm-scripts.json')
+    );
+  }
+  return localScriptStore;
+}
 
 let explicitlySelectedSourceId: string | null = null;
 
@@ -81,6 +94,7 @@ function getProtectedRegistry(): ProtectedWindowRegistry {
     main: mainWindow,
     hostToolbar: hostToolbarWindow,
     chat: chatWindow,
+    script: scriptWindow,
     sourcePicker: sourcePickerWindow,
     settings: settingsWindow,
   };
@@ -95,6 +109,7 @@ function getAllOpenUiWindows(): BrowserWindow[] {
     mainWindow,
     hostToolbarWindow,
     chatWindow,
+    scriptWindow,
     sourcePickerWindow,
     settingsWindow,
   ].filter((w): w is BrowserWindow => Boolean(w && !w.isDestroyed()));
@@ -140,6 +155,7 @@ let hostOverlayState: HostOverlayUiState = {
   selectedSourceId: null,
   playWasapiTestTone: false,
   chatOpen: false,
+  scriptOpen: false,
   hasUnreadChat: false,
   sourcePickerOpen: false,
   settingsOpen: false,
@@ -155,6 +171,12 @@ function broadcastHostOverlayState(): void {
         !chatWindow.isDestroyed() &&
         chatWindow.isVisible() &&
         !chatWindow.isMinimized()
+    ),
+    scriptOpen: Boolean(
+      scriptWindow &&
+        !scriptWindow.isDestroyed() &&
+        scriptWindow.isVisible() &&
+        !scriptWindow.isMinimized()
     ),
     sourcePickerOpen: Boolean(
       sourcePickerWindow &&
@@ -216,6 +238,10 @@ function closeHostOverlayWindows(restoreMain: boolean): void {
   }
   chatWindow = null;
   lastHostToolbarBounds = null;
+  taskbarDwmController?.setTaskbarVisibilityMode(
+    'normal',
+    'host_session_ended_restore_taskbar'
+  );
   captureProtection.resetToDefaultOn(getProtectedRegistry());
   hostOverlayState = {
     ...hostOverlayState,
@@ -288,7 +314,8 @@ function isTransparentOverlayWindow(win: BrowserWindow): boolean {
     role === 'host-toolbar' ||
     role === 'host-source-picker' ||
     role === 'host-settings' ||
-    role === 'chat'
+    role === 'chat' ||
+    role === 'script'
   );
 }
 
@@ -983,6 +1010,104 @@ async function createOrFocusChatWindow(): Promise<BrowserWindow> {
   return win;
 }
 
+async function createOrFocusScriptWindow(): Promise<BrowserWindow> {
+  if (scriptWindow && !scriptWindow.isDestroyed()) {
+    if (scriptWindow.isMinimized()) {
+      scriptWindow.restore();
+    }
+    scriptWindow.setAlwaysOnTop(true, 'floating');
+    captureProtection.applyToWindow(scriptWindow, 'script');
+    scriptWindow.show();
+    scriptWindow.focus();
+    broadcastHostOverlayState();
+    return scriptWindow;
+  }
+
+  const anchor =
+    hostToolbarWindow && !hostToolbarWindow.isDestroyed()
+      ? hostToolbarWindow.getBounds()
+      : mainWindow && !mainWindow.isDestroyed()
+        ? mainWindow.getBounds()
+        : screen.getPrimaryDisplay().workArea;
+  const display = screen.getDisplayMatching(anchor);
+  const wa = display.workArea;
+  const width = 480;
+  const height = 420;
+  const initialBounds = clampRectToDisplayWorkArea(
+    {
+      x:
+        hostToolbarWindow && !hostToolbarWindow.isDestroyed()
+          ? anchor.x
+          : wa.x + Math.max(24, Math.floor((wa.width - width) / 2)),
+      y:
+        hostToolbarWindow && !hostToolbarWindow.isDestroyed()
+          ? anchor.y + HOST_TOOLBAR_VISIBLE_BAR_HEIGHT + 12
+          : wa.y + 40,
+      width,
+      height,
+    },
+    anchor
+  );
+
+  const win = new BrowserWindow({
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: 340,
+    minHeight: 260,
+    frame: false,
+    transparent: true,
+    show: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    hasShadow: false,
+    title: 'Elm-AnyDesk — Private Script Viewer',
+    icon: getWindowIconPath(),
+    autoHideMenuBar: true,
+    backgroundColor: '#00000000',
+    webPreferences: createSecureWebPreferences(),
+  });
+
+  windowRoles.set(win, 'script');
+  win.setAlwaysOnTop(true, 'floating');
+  attachWindowSecurityGuards(win);
+  captureProtection.applyToWindow(win, 'script');
+
+  const rendererHtmlPath = path.join(__dirname, '../renderer/index.html');
+  await win.loadFile(rendererHtmlPath, { query: { role: 'script' } });
+  captureProtection.applyToWindow(win, 'script');
+  if (!win.isDestroyed() && !win.isVisible()) {
+    win.show();
+    captureProtection.applyToWindow(win, 'script');
+  }
+
+  win.on('show', () => {
+    captureProtection.applyToWindow(win, 'script');
+    broadcastHostOverlayState();
+  });
+  win.on('hide', () => {
+    broadcastHostOverlayState();
+  });
+  win.on('minimize', () => {
+    broadcastHostOverlayState();
+  });
+  win.on('restore', () => {
+    captureProtection.applyToWindow(win, 'script');
+    broadcastHostOverlayState();
+  });
+  win.on('closed', () => {
+    scriptWindow = null;
+    broadcastCaptureProtectionState();
+    broadcastHostOverlayState();
+  });
+
+  scriptWindow = win;
+  broadcastCaptureProtectionState();
+  broadcastHostOverlayState();
+  return win;
+}
+
 let presentationWindow: BrowserWindow | null = null;
 
 async function createOrFocusPresentationWindow(): Promise<BrowserWindow> {
@@ -1614,6 +1739,17 @@ function registerIpcHandlers(): void {
         ...hostOverlayState,
         ...patch,
       };
+      if (patch.sessionActive === true) {
+        taskbarDwmController?.setTaskbarVisibilityMode(
+          'host-hidden',
+          'host_overlay_session_active'
+        );
+      } else if (patch.sessionActive === false) {
+        taskbarDwmController?.setTaskbarVisibilityMode(
+          'normal',
+          'host_overlay_session_inactive'
+        );
+      }
       broadcastHostOverlayState();
       return hostOverlayState;
     }
@@ -1638,6 +1774,10 @@ function registerIpcHandlers(): void {
           // Requirement 4: Default to ON on every new Host session
           captureProtection.resetToDefaultOn(getProtectedRegistry());
         }
+        taskbarDwmController?.setTaskbarVisibilityMode(
+          'host-hidden',
+          'host_toolbar_opened_hide_taskbar'
+        );
         await createOrShowHostToolbarWindow();
         return { open: true };
       }
@@ -1708,6 +1848,53 @@ function registerIpcHandlers(): void {
     }
     return { closed: false };
   });
+
+  ipcMain.handle(
+    'elm:script-window-toggle',
+    async (_event, open?: boolean): Promise<{ open: boolean }> => {
+      const currentlyOpen = Boolean(
+        scriptWindow && !scriptWindow.isDestroyed() && scriptWindow.isVisible()
+      );
+      const shouldOpen = typeof open === 'boolean' ? open : !currentlyOpen;
+      if (shouldOpen) {
+        await createOrFocusScriptWindow();
+        return { open: true };
+      }
+      if (scriptWindow && !scriptWindow.isDestroyed()) {
+        scriptWindow.close();
+        scriptWindow = null;
+      }
+      broadcastCaptureProtectionState();
+      broadcastHostOverlayState();
+      return { open: false };
+    }
+  );
+
+  ipcMain.handle('elm:script-window-close', (): { closed: boolean } => {
+    if (scriptWindow && !scriptWindow.isDestroyed()) {
+      scriptWindow.close();
+      scriptWindow = null;
+      broadcastCaptureProtectionState();
+      broadcastHostOverlayState();
+      return { closed: true };
+    }
+    return { closed: false };
+  });
+
+  ipcMain.handle('elm:scripts-get', (): ScriptsCollectionState => {
+    return getLocalScriptStore().getState();
+  });
+
+  ipcMain.handle(
+    'elm:scripts-save',
+    (_event, nextState: ScriptsCollectionState): ScriptsCollectionState => {
+      const saved = getLocalScriptStore().saveState(nextState);
+      for (const win of getAllOpenUiWindows()) {
+        win.webContents.send('elm:scripts-updated', saved);
+      }
+      return saved;
+    }
+  );
 
   ipcMain.handle('elm:restore-and-focus-main-window', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1880,6 +2067,9 @@ app.whenReady().then(async () => {
     }
     if (chatWindow && !chatWindow.isDestroyed()) {
       chatWindow.setBounds(clampRectToDisplayWorkArea(chatWindow.getBounds()), false);
+    }
+    if (scriptWindow && !scriptWindow.isDestroyed()) {
+      scriptWindow.setBounds(clampRectToDisplayWorkArea(scriptWindow.getBounds()), false);
     }
     if (sourcePickerWindow && !sourcePickerWindow.isDestroyed()) {
       positionPopupBelowHostToolbar(sourcePickerWindow, 360, 340, 'center');

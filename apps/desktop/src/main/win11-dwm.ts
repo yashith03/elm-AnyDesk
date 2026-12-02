@@ -5,6 +5,20 @@ import type {
   TaskbarTransitionEvent,
 } from '../shared/bridge';
 
+export type TaskbarVisibilityMode = 'normal' | 'host-hidden';
+
+/**
+ * Pure role-based taskbar visibility rule:
+ * - 'host-hidden': hide running taskbar icon during an active Host session (even when minimized).
+ * - 'normal': keep normal Windows taskbar icon visible for Viewer and Idle states.
+ */
+export function shouldHideTaskbarIcon(
+  mode: TaskbarVisibilityMode,
+  _isMinimized: boolean
+): boolean {
+  return mode === 'host-hidden';
+}
+
 // Win32 / DWM Constants
 const GWL_EXSTYLE = -20;
 const WS_EX_TOOLWINDOW = 0x00000080n;
@@ -174,7 +188,8 @@ function createSolidWhiteBitmap(
 export class Win11TaskbarDwmController {
   private readonly win: BrowserWindow;
   private readonly hwnd: bigint;
-  private skipTaskbarActive = true;
+  private skipTaskbarActive = false;
+  private visibilityMode: TaskbarVisibilityMode = 'normal';
 
   private forceIconicHResult = -1;
   private hasIconicBitmapHResult = -1;
@@ -262,21 +277,32 @@ export class Win11TaskbarDwmController {
     );
     this.invalidateBitmapsHResult = apis.DwmInvalidateIconicBitmaps(this.hwnd);
 
-    // 3. Configure unpinned Windows 11 taskbar visibility:
-    // Hide running taskbar icon while open/restored, show while minimized
-    this.applySkipTaskbar(true, 'initial_open_hide_taskbar');
+    // 3. Configure role-based Windows 11 taskbar visibility:
+    // Normal (Viewer / Idle) keeps the taskbar icon visible; Host session hides it even while minimized.
+    this.applySkipTaskbar(
+      shouldHideTaskbarIcon(this.visibilityMode, this.win.isMinimized()),
+      this.visibilityMode === 'host-hidden'
+        ? 'initial_host_hide_taskbar'
+        : 'initial_normal_show_taskbar'
+    );
 
     this.win.on('minimize', () => {
-      // Show taskbar icon while minimized so the user can see it and click-to-restore
-      this.applySkipTaskbar(false, 'window_minimized_show_taskbar');
+      const hide = shouldHideTaskbarIcon(this.visibilityMode, true);
+      this.applySkipTaskbar(
+        hide,
+        hide ? 'window_minimized_keep_hidden_host' : 'window_minimized_show_taskbar'
+      );
       this.invalidateBitmapsHResult = apis.DwmInvalidateIconicBitmaps(this.hwnd);
     });
 
     this.win.on('restore', () => {
-      // Wait briefly for Windows restore transition to complete, then hide taskbar icon again
       setTimeout(() => {
         if (!this.win.isDestroyed() && !this.win.isMinimized()) {
-          this.applySkipTaskbar(true, 'window_restored_hide_taskbar');
+          const hide = shouldHideTaskbarIcon(this.visibilityMode, false);
+          this.applySkipTaskbar(
+            hide,
+            hide ? 'window_restored_keep_hidden_host' : 'window_restored_show_taskbar'
+          );
           this.invalidateBitmapsHResult = apis.DwmInvalidateIconicBitmaps(
             this.hwnd
           );
@@ -286,9 +312,35 @@ export class Win11TaskbarDwmController {
 
     this.win.on('show', () => {
       if (!this.win.isMinimized()) {
-        this.applySkipTaskbar(true, 'window_shown_hide_taskbar');
+        const hide = shouldHideTaskbarIcon(this.visibilityMode, false);
+        this.applySkipTaskbar(
+          hide,
+          hide ? 'window_shown_keep_hidden_host' : 'window_shown_show_taskbar'
+        );
       }
     });
+  }
+
+  public getTaskbarVisibilityMode(): TaskbarVisibilityMode {
+    return this.visibilityMode;
+  }
+
+  public setTaskbarVisibilityMode(
+    mode: TaskbarVisibilityMode,
+    reason?: string
+  ): void {
+    const changed = this.visibilityMode !== mode;
+    this.visibilityMode = mode;
+    const hide = shouldHideTaskbarIcon(mode, this.win.isMinimized());
+    if (changed || this.skipTaskbarActive !== hide) {
+      this.applySkipTaskbar(
+        hide,
+        reason ??
+          (hide
+            ? 'role_host_hide_taskbar'
+            : 'role_normal_restore_taskbar')
+      );
+    }
   }
 
   private applySkipTaskbar(skip: boolean, reason: string): void {

@@ -2916,6 +2916,7 @@ export class DesktopAuthAndInviteController {
       pType !== 'answer' &&
       pType !== 'ice-candidate' &&
       pType !== 'media-status' &&
+      pType !== 'ice-restart-request' &&
       pType !== 'teardown'
     ) {
       return {

@@ -26,10 +26,12 @@ import type { ThemeMode, ThemeStateSnapshot } from './theme';
 import type { RecentPeerEntry } from './recent-peers';
 import type { FloatingPanelAppearance } from './floating-panel';
 import type { CaptureProtectionState } from './capture-protection';
+import type { ScriptsCollectionState } from './scripts';
 
 export type DesktopWindowRole =
   | 'main'
   | 'chat'
+  | 'script'
   | 'presentation'
   | 'host-toolbar'
   | 'host-source-picker'
@@ -118,10 +120,14 @@ export interface WasapiEndpointProbeResult {
 
 export interface WasapiAudioChunkPayload {
   readonly sampleRate: number;
+  readonly channels?: number;
   readonly frames: number;
   readonly rms: number;
+  readonly rmsLeft?: number;
+  readonly rmsRight?: number;
   readonly peak: number;
-  readonly pcmFloat32Base64: string;
+  readonly pcmFloat32?: Float32Array;
+  readonly pcmFloat32Base64?: string;
 }
 
 export interface ApiActionResult<T> {
@@ -154,6 +160,9 @@ export interface HostOverlayUiState {
   readonly peerDisplayName: string;
   readonly connectionState: string;
   readonly iceConnectionState: string;
+  readonly transportHealthState?: 'connecting' | 'connected' | 'degraded' | 'reconnecting' | 'ended';
+  readonly reconnectingRemainingMs?: number;
+  readonly videoQualityTier?: 0 | 1 | 2 | 3;
   readonly dataChannelState: 'closed' | 'connecting' | 'open';
   readonly hostMediaState: HostMediaRuntimeState | null;
   readonly hostMicMutedLocally: boolean;
@@ -171,6 +180,7 @@ export interface HostOverlayUiState {
   readonly selectedSourceId: string | null;
   readonly playWasapiTestTone: boolean;
   readonly chatOpen: boolean;
+  readonly scriptOpen?: boolean;
   readonly hasUnreadChat?: boolean;
   readonly sourcePickerOpen: boolean;
   readonly settingsOpen: boolean;
@@ -451,6 +461,15 @@ export interface ElmDesktopBridge {
   toggleHostSourcePickerPopup: (open?: boolean) => Promise<{ open: boolean }>;
   toggleHostSettingsPopup: (open?: boolean) => Promise<{ open: boolean }>;
   closeSeparateChatWindow: () => Promise<{ closed: boolean }>;
+  toggleScriptWindow: (open?: boolean) => Promise<{ open: boolean }>;
+  closeScriptWindow: () => Promise<{ closed: boolean }>;
+  getScriptsState: () => Promise<ScriptsCollectionState>;
+  saveScriptsState: (
+    nextState: ScriptsCollectionState
+  ) => Promise<ScriptsCollectionState>;
+  onScriptsUpdated: (
+    listener: (state: ScriptsCollectionState) => void
+  ) => () => void;
   restoreAndFocusMainWindow: () => Promise<void>;
   getFloatingAppearance: () => Promise<FloatingPanelAppearance>;
   setFloatingAppearance: (

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSolidWhiteBgraBuffer } from '../src/main/win11-dwm.ts';
+import {
+  buildSolidWhiteBgraBuffer,
+  shouldHideTaskbarIcon,
+} from '../src/main/win11-dwm.ts';
 
 test('buildSolidWhiteBgraBuffer returns pure opaque white (#FFFFFF) pixels with no logos or borders', () => {
   const width = 200;
@@ -14,4 +17,15 @@ test('buildSolidWhiteBgraBuffer returns pure opaque white (#FFFFFF) pixels with 
     assert.equal(buf[i + 2], 255, `red channel at byte ${i + 2} must be 255`);
     assert.equal(buf[i + 3], 255, `alpha channel at byte ${i + 3} must be 255`);
   }
+});
+
+
+test('shouldHideTaskbarIcon hides taskbar icon for Host (open & minimized) and keeps it visible for Viewer/Idle', () => {
+  // Active Host session: hidden both when open and when minimized
+  assert.equal(shouldHideTaskbarIcon('host-hidden', false), true);
+  assert.equal(shouldHideTaskbarIcon('host-hidden', true), true);
+
+  // Viewer or Idle: normal Windows taskbar icon stays visible both when open and when minimized
+  assert.equal(shouldHideTaskbarIcon('normal', false), false);
+  assert.equal(shouldHideTaskbarIcon('normal', true), false);
 });

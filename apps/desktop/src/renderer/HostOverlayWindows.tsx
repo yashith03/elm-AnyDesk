@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getSessionViewers, MAX_SESSION_VIEWERS } from '@elm/protocol';
 import {
+  extractClipboardImageFromPaste,
   MAX_CHAT_IMAGE_BYTES,
   SUPPORTED_CHAT_IMAGE_MIME_TYPES,
   validateChatImageAttachment,
@@ -19,6 +20,11 @@ import {
   type FloatingPanelAppearance,
 } from '../shared/floating-panel';
 import { getChatStatusDisplay } from '../shared/session-ui-status';
+import {
+  computeChatTextareaHeightPx,
+  prepareChatMessageForSend,
+  shouldSubmitChatComposerKeyDown,
+} from '../shared/chat-multiline';
 import type { ThemeStateSnapshot } from '../shared/theme';
 import { computeHostToolbarMediaControls } from '../shared/toolbar-media';
 
@@ -66,20 +72,42 @@ export function HostFloatingToolbarWindow(props: {
     : null;
 
   const isScreenSharing = Boolean(hostMedia?.screenVideo.active);
-  const statusLabel = isScreenSharing
-    ? 'Sharing'
-    : overlay.connectionState === 'connected'
-      ? 'Not Sharing'
-      : overlay.connectionState === 'failed'
-        ? 'Failed'
-        : 'Connecting';
-  const statusTone = isScreenSharing
-    ? 'online'
-    : overlay.connectionState === 'connected'
-      ? 'pending'
-      : overlay.connectionState === 'failed'
-        ? 'offline'
-        : 'pending';
+  const isReconnecting = overlay.transportHealthState === 'reconnecting';
+  const reconnectingCountdownSec =
+    isReconnecting &&
+    typeof overlay.reconnectingRemainingMs === 'number' &&
+    overlay.reconnectingRemainingMs > 0
+      ? Math.ceil(overlay.reconnectingRemainingMs / 1000)
+      : null;
+  const isLowBandwidth =
+    !isReconnecting &&
+    (overlay.transportHealthState === 'degraded' ||
+      (typeof overlay.videoQualityTier === 'number' &&
+        overlay.videoQualityTier <= 1));
+  const statusLabel = isReconnecting
+    ? reconnectingCountdownSec !== null
+      ? `Reconnecting (${reconnectingCountdownSec}s)`
+      : 'Reconnecting'
+    : isScreenSharing
+      ? isLowBandwidth
+        ? 'Sharing · Low BW'
+        : 'Sharing'
+      : overlay.connectionState === 'connected'
+        ? 'Not Sharing'
+        : overlay.connectionState === 'failed'
+          ? 'Failed'
+          : 'Connecting';
+  const statusTone = isReconnecting
+    ? 'pending'
+    : isScreenSharing
+      ? isLowBandwidth
+        ? 'pending'
+        : 'online'
+      : overlay.connectionState === 'connected'
+        ? 'pending'
+        : overlay.connectionState === 'failed'
+          ? 'offline'
+          : 'pending';
 
   const protection = overlay.captureProtection;
 
@@ -692,6 +720,54 @@ export function HostFloatingToolbarWindow(props: {
           </button>
         </span>
 
+        {/* Script Viewer Popup (icon-only) */}
+        <span
+          className="host-tooltip-trigger no-drag"
+          onPointerEnter={(e) =>
+            scheduleTooltip('script', 'Script Viewer', e.currentTarget)
+          }
+          onPointerLeave={hideTooltip}
+          onPointerDown={hideTooltip}
+        >
+          <button
+            type="button"
+            data-testid="floating-script-toggle"
+            className={
+              overlay.scriptOpen
+                ? 'toolbar-icon-btn host-icon-only-btn no-drag active'
+                : 'toolbar-icon-btn host-icon-only-btn no-drag'
+            }
+            aria-expanded={Boolean(overlay.scriptOpen)}
+            aria-label="Script viewer"
+            onFocus={(e) =>
+              scheduleTooltip('script', 'Script Viewer', e.currentTarget)
+            }
+            onBlur={hideTooltip}
+            onClick={() => {
+              hideTooltip();
+              void window.elmDesktop.toggleScriptWindow();
+            }}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="16" y1="13" x2="8" y2="13" />
+              <line x1="16" y1="17" x2="8" y2="17" />
+              <line x1="10" y1="9" x2="8" y2="9" />
+            </svg>
+          </button>
+        </span>
+
         {/* Settings Popup (icon-only) */}
         <span
           className="host-tooltip-trigger no-drag"
@@ -742,6 +818,50 @@ export function HostFloatingToolbarWindow(props: {
         </span>
 
         <span className="floating-toolbar-divider" aria-hidden="true" />
+
+        {/* Restore / Show Main Window (icon-only) */}
+        <span
+          className="host-tooltip-trigger no-drag"
+          onPointerEnter={(e) =>
+            scheduleTooltip('restore-main', 'Show Main Window', e.currentTarget)
+          }
+          onPointerLeave={hideTooltip}
+          onPointerDown={hideTooltip}
+        >
+          <button
+            type="button"
+            data-testid="floating-restore-main-window"
+            className="toolbar-icon-btn host-icon-only-btn no-drag"
+            aria-label="Show main window"
+            onFocus={(e) =>
+              scheduleTooltip(
+                'restore-main',
+                'Show Main Window',
+                e.currentTarget
+              )
+            }
+            onBlur={hideTooltip}
+            onClick={() => {
+              hideTooltip();
+              void window.elmDesktop.restoreAndFocusMainWindow();
+            }}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <line x1="3" y1="9" x2="21" y2="9" />
+            </svg>
+          </button>
+        </span>
 
         {/* End Session (icon-only) */}
         <span
@@ -1026,6 +1146,36 @@ export function HostSettingsPopup(props: {
             }
           />
         </label>
+
+        <label className="sidebar-slider">
+          <span>Script Opacity: {Math.round(appearance.scriptBgOpacity * 100)}%</span>
+          <input
+            type="range"
+            data-testid="settings-script-opacity-slider"
+            min={0.35}
+            max={1}
+            step={0.05}
+            value={appearance.scriptBgOpacity}
+            onChange={(e) =>
+              updateAppearance({ scriptBgOpacity: Number(e.target.value) })
+            }
+          />
+        </label>
+
+        <label className="sidebar-slider">
+          <span>Script Text Size: {appearance.scriptTextSizePx}px</span>
+          <input
+            type="range"
+            data-testid="settings-script-text-size-slider"
+            min={14}
+            max={48}
+            step={1}
+            value={appearance.scriptTextSizePx}
+            onChange={(e) =>
+              updateAppearance({ scriptTextSizePx: Number(e.target.value) })
+            }
+          />
+        </label>
       </div>
 
       <div className="sidebar-section">
@@ -1070,8 +1220,18 @@ export function PrivateChatPopupWindow(props: {
     () => typeof document === 'undefined' || document.visibilityState === 'visible'
   );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = chatTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const { heightPx, overflowY } = computeChatTextareaHeightPx(el.scrollHeight);
+    el.style.height = `${heightPx}px`;
+    el.style.overflowY = overflowY;
+  }, [chatInputText]);
 
   useEffect(() => {
     const onVisChange = () => {
@@ -1119,11 +1279,8 @@ export function PrivateChatPopupWindow(props: {
     dataChannelState: volatileState?.dataChannelState ?? 'closed',
   });
 
-  const handleAttachImage = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+  const stageImageFile = (file: File, displayNameOverride?: string) => {
     setChatAttachmentError(null);
-    if (!file) return;
     const normalizedMime = file.type.trim().toLowerCase();
     if (
       !(SUPPORTED_CHAT_IMAGE_MIME_TYPES as readonly string[]).includes(
@@ -1156,20 +1313,42 @@ export function PrivateChatPopupWindow(props: {
         return;
       }
       setPendingImageDataUrl(reader.result);
-      setPendingImageName(file.name);
+      setPendingImageName(displayNameOverride || file.name || 'pasted-image.png');
       setPendingImageMimeType(normalizedMime);
       setPendingImageByteLength(file.size);
     };
     reader.readAsDataURL(file);
   };
 
+  const handleAttachImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    stageImageFile(file);
+  };
+
+  const handleChatPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const extracted = extractClipboardImageFromPaste<File>(e.clipboardData);
+    if (extracted.kind === 'unsupported_image') {
+      e.preventDefault();
+      setChatAttachmentError(
+        `Unsupported image type "${extracted.mimeType}". Supported: PNG, JPEG, WEBP, GIF.`
+      );
+      return;
+    }
+    if (extracted.kind === 'image') {
+      e.preventDefault();
+      stageImageFile(extracted.file, extracted.suggestedName);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setChatAttachmentError(null);
-    const rawText = chatInputText.trim();
+    const rawText = prepareChatMessageForSend(chatInputText);
     if (!rawText && !pendingImageDataUrl) return;
     const text =
-      rawText || `[In-memory image: ${pendingImageName ?? 'image'}]`;
+      rawText ?? `[In-memory image: ${pendingImageName ?? 'image'}]`;
 
     await window.elmDesktop.sendChatFromChatWindow({
       text,
@@ -1402,12 +1581,29 @@ export function PrivateChatPopupWindow(props: {
             >
               Attach Image
             </button>
-            <input
-              type="text"
+            <textarea
+              ref={chatTextareaRef}
+              rows={1}
               className="code-input chat-text-input"
               placeholder="Type a private message..."
               value={chatInputText}
               onChange={(e) => setChatInputText(e.target.value)}
+              onPaste={handleChatPaste}
+              onKeyDown={(e) => {
+                if (
+                  shouldSubmitChatComposerKeyDown({
+                    key: e.key,
+                    shiftKey: e.shiftKey,
+                    isComposing: e.nativeEvent.isComposing,
+                    ctrlKey: e.ctrlKey,
+                    altKey: e.altKey,
+                    metaKey: e.metaKey,
+                  })
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
             />
             <button type="submit" className="primary-btn">
               Send

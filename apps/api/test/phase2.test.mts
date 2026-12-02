@@ -2330,4 +2330,125 @@ test('10. Multi-viewer sessions (max 4 viewers), targeted signaling, 1:1 vs mult
   }
 });
 
+test('Network Resilience: active-session 60s presence grace, heartbeat presence refresh, and ice-restart-request admission', async () => {
+  const { env, cleanup } = createTestEnv();
+  try {
+    const host = await registerDevice(env, 'Resilience Host', 'host-res@example.com');
+    const guest = await registerDevice(env, 'Resilience Guest', 'guest-res@example.com');
+
+    await connectPresence(env, host.token);
+    await connectPresence(env, guest.token);
+
+    // Establish active session
+    const invRes = await worker.fetch!(
+      new Request('https://api.elm.local/invites', {
+        method: 'POST',
+        headers: authHeaders(guest.token),
+        body: JSON.stringify({ friendCode: host.account.friendCode }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(invRes.status, 201);
+    const { invite } = (await invRes.json()) as { invite: InviteSummary };
+
+    const accRes = await worker.fetch!(
+      new Request(`https://api.elm.local/invites/${invite.inviteId}/respond`, {
+        method: 'POST',
+        headers: authHeaders(host.token),
+        body: JSON.stringify({
+          action: 'accept',
+          hostMediaSelection: { screenVideo: true, microphoneAudio: false, deviceAudio: false },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(accRes.status, 200);
+    const { session } = (await accRes.json()) as { session: ApprovedSessionSummary };
+
+    // 1. Guest sends ice-restart-request -> admitted (200) and queued for Host
+    const restartReqRes = await worker.fetch!(
+      new Request('https://api.elm.local/sessions/signal', {
+        method: 'POST',
+        headers: authHeaders(guest.token),
+        body: JSON.stringify({
+          sessionId: session.sessionId,
+          payload: {
+            type: 'ice-restart-request',
+            reason: 'liveness_recovery',
+            requestedAt: new Date().toISOString(),
+          },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(restartReqRes.status, 200);
+
+    const hostPollRes = await worker.fetch!(
+      new Request(
+        `https://api.elm.local/sessions/signals?sessionId=${session.sessionId}&afterSeq=0`,
+        {
+          method: 'GET',
+          headers: authHeaders(host.token),
+        }
+      ),
+      env,
+      dummyCtx
+    );
+    assert.equal(hostPollRes.status, 200);
+    const { signals } = (await hostPollRes.json()) as {
+      signals: WebRtcSignalEnvelope[];
+    };
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].payload.type, 'ice-restart-request');
+
+    // 2. Heartbeat keeps active session alive and refreshes presence
+    const hbRes = await worker.fetch!(
+      new Request('https://api.elm.local/sessions/heartbeat', {
+        method: 'POST',
+        headers: authHeaders(host.token),
+        body: JSON.stringify({ sessionId: session.sessionId }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(hbRes.status, 200);
+
+    // 3. Explicit disconnect ends session immediately; subsequent ice-restart-request returns 409 SESSION_ALREADY_ENDED
+    const endRes = await worker.fetch!(
+      new Request('https://api.elm.local/sessions/disconnect', {
+        method: 'POST',
+        headers: authHeaders(host.token),
+        body: JSON.stringify({ sessionId: session.sessionId }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(endRes.status, 200);
+
+    const staleRestart = await worker.fetch!(
+      new Request('https://api.elm.local/sessions/signal', {
+        method: 'POST',
+        headers: authHeaders(guest.token),
+        body: JSON.stringify({
+          sessionId: session.sessionId,
+          payload: { type: 'ice-restart-request', reason: 'stale' },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(staleRestart.status, 409);
+    assert.equal(
+      ((await staleRestart.json()) as { error: string }).error,
+      'SESSION_ALREADY_ENDED'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+
 

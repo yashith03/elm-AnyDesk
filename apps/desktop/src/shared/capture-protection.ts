@@ -2,6 +2,7 @@ export interface CaptureProtectionWindowStatus {
   readonly main: boolean;
   readonly hostToolbar: boolean;
   readonly chat: boolean;
+  readonly script: boolean;
   readonly sourcePicker: boolean;
   readonly settings: boolean;
 }
@@ -38,7 +39,12 @@ export const WIN32_AFFINITY_NONE = 0x00;
 export function isAlwaysProtectedWindowKey(
   key: keyof CaptureProtectionWindowStatus
 ): boolean {
-  return key === 'chat' || key === 'sourcePicker' || key === 'settings';
+  return (
+    key === 'chat' ||
+    key === 'script' ||
+    key === 'sourcePicker' ||
+    key === 'settings'
+  );
 }
 
 /**

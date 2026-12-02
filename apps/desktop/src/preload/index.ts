@@ -20,6 +20,7 @@ import type {
 } from '../shared/bridge';
 import type { CaptureProtectionState } from '../shared/capture-protection';
 import type { FloatingPanelAppearance } from '../shared/floating-panel';
+import type { ScriptsCollectionState } from '../shared/scripts';
 import type { ThemeMode, ThemeStateSnapshot } from '../shared/theme';
 
 const bridge: ElmDesktopBridge = Object.freeze({
@@ -290,6 +291,30 @@ const bridge: ElmDesktopBridge = Object.freeze({
     ipcRenderer.invoke('elm:host-settings-toggle', open),
   closeSeparateChatWindow: (): Promise<{ closed: boolean }> =>
     ipcRenderer.invoke('elm:close-separate-chat-window'),
+  toggleScriptWindow: (open?: boolean): Promise<{ open: boolean }> =>
+    ipcRenderer.invoke('elm:script-window-toggle', open),
+  closeScriptWindow: (): Promise<{ closed: boolean }> =>
+    ipcRenderer.invoke('elm:script-window-close'),
+  getScriptsState: (): Promise<ScriptsCollectionState> =>
+    ipcRenderer.invoke('elm:scripts-get'),
+  saveScriptsState: (
+    nextState: ScriptsCollectionState
+  ): Promise<ScriptsCollectionState> =>
+    ipcRenderer.invoke('elm:scripts-save', nextState),
+  onScriptsUpdated: (
+    listener: (state: ScriptsCollectionState) => void
+  ): (() => void) => {
+    const wrapped = (
+      _event: IpcRendererEvent,
+      state: ScriptsCollectionState
+    ) => {
+      listener(state);
+    };
+    ipcRenderer.on('elm:scripts-updated', wrapped);
+    return () => {
+      ipcRenderer.removeListener('elm:scripts-updated', wrapped);
+    };
+  },
   restoreAndFocusMainWindow: (): Promise<void> =>
     ipcRenderer.invoke('elm:restore-and-focus-main-window'),
   getFloatingAppearance: (): Promise<FloatingPanelAppearance> =>

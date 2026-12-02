@@ -1,8 +1,16 @@
-import type { HostMediaRuntimeState, SessionTeardownReceipt } from '@elm/protocol';
+import type {
+  HostMediaRuntimeState,
+  SessionTeardownReceipt,
+  TransportHealthState,
+  VideoQualityTier,
+} from '@elm/protocol';
 
 export interface SessionStatusSnapshotInput {
   readonly connectionState: RTCPeerConnectionState;
   readonly iceConnectionState: RTCIceConnectionState;
+  readonly transportHealthState?: TransportHealthState;
+  readonly reconnectingRemainingMs?: number;
+  readonly videoQualityTier?: VideoQualityTier;
   readonly dataChannelState: 'closed' | 'connecting' | 'open';
   readonly hostMediaState: HostMediaRuntimeState;
   readonly guestVideoTracksCount: number;
@@ -18,6 +26,8 @@ export interface TransportStatusDisplay {
     | 'Disconnected';
   readonly tone: 'online' | 'pending' | 'offline';
   readonly isConnected: boolean;
+  readonly reconnectingCountdownSec?: number | null;
+  readonly isLowBandwidth?: boolean;
 }
 
 export interface ChatStatusDisplay {
@@ -45,11 +55,28 @@ export interface RoleStageStatusDisplay {
 export function getTransportStatusDisplay(
   snap: Pick<
     SessionStatusSnapshotInput,
-    'connectionState' | 'iceConnectionState' | 'teardownReceipt'
+    | 'connectionState'
+    | 'iceConnectionState'
+    | 'teardownReceipt'
+    | 'transportHealthState'
+    | 'reconnectingRemainingMs'
+    | 'videoQualityTier'
   >
 ): TransportStatusDisplay {
-  if (snap.teardownReceipt || snap.connectionState === 'closed') {
+  if (snap.teardownReceipt || snap.connectionState === 'closed' || snap.transportHealthState === 'ended') {
     return { label: 'Disconnected', tone: 'offline', isConnected: false };
+  }
+  if (snap.transportHealthState === 'reconnecting') {
+    const countdownSec =
+      typeof snap.reconnectingRemainingMs === 'number' && snap.reconnectingRemainingMs > 0
+        ? Math.ceil(snap.reconnectingRemainingMs / 1000)
+        : null;
+    return {
+      label: 'Reconnecting',
+      tone: 'pending',
+      isConnected: false,
+      reconnectingCountdownSec: countdownSec,
+    };
   }
   if (
     snap.connectionState === 'failed' ||
@@ -62,7 +89,15 @@ export function getTransportStatusDisplay(
     snap.iceConnectionState === 'connected' ||
     snap.iceConnectionState === 'completed'
   ) {
-    return { label: 'Connected', tone: 'online', isConnected: true };
+    const isLowBandwidth =
+      snap.transportHealthState === 'degraded' ||
+      (typeof snap.videoQualityTier === 'number' && snap.videoQualityTier <= 1);
+    return {
+      label: 'Connected',
+      tone: 'online',
+      isConnected: true,
+      isLowBandwidth,
+    };
   }
   if (
     snap.connectionState === 'disconnected' ||

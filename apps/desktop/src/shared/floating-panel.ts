@@ -1,8 +1,10 @@
 export interface FloatingPanelAppearance {
   readonly barBgOpacity: number;
   readonly chatBgOpacity: number;
+  readonly scriptBgOpacity: number;
   readonly barTextSizePx: number;
   readonly chatTextSizePx: number;
+  readonly scriptTextSizePx: number;
 }
 
 export interface FloatingPanelLayout {
@@ -16,8 +18,10 @@ export const DEFAULT_FLOATING_PANEL_APPEARANCE: FloatingPanelAppearance =
   Object.freeze({
     barBgOpacity: 0.92,
     chatBgOpacity: 0.92,
+    scriptBgOpacity: 0.92,
     barTextSizePx: 13,
     chatTextSizePx: 14,
+    scriptTextSizePx: 24,
   });
 
 export const DEFAULT_FLOATING_PANEL_LAYOUT: FloatingPanelLayout = Object.freeze({
@@ -46,6 +50,11 @@ export function sanitizeFloatingPanelAppearance(
       0.35,
       1.0
     ),
+    scriptBgOpacity: clampNumber(
+      raw?.scriptBgOpacity ?? DEFAULT_FLOATING_PANEL_APPEARANCE.scriptBgOpacity,
+      0.35,
+      1.0
+    ),
     barTextSizePx: Math.round(
       clampNumber(
         raw?.barTextSizePx ?? DEFAULT_FLOATING_PANEL_APPEARANCE.barTextSizePx,
@@ -58,6 +67,13 @@ export function sanitizeFloatingPanelAppearance(
         raw?.chatTextSizePx ?? DEFAULT_FLOATING_PANEL_APPEARANCE.chatTextSizePx,
         12,
         18
+      )
+    ),
+    scriptTextSizePx: Math.round(
+      clampNumber(
+        raw?.scriptTextSizePx ?? DEFAULT_FLOATING_PANEL_APPEARANCE.scriptTextSizePx,
+        14,
+        48
       )
     ),
   };

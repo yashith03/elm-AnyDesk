@@ -14,6 +14,7 @@ export interface ProtectedWindowRegistry {
   readonly main: BrowserWindow | null;
   readonly hostToolbar: BrowserWindow | null;
   readonly chat: BrowserWindow | null;
+  readonly script: BrowserWindow | null;
   readonly sourcePicker: BrowserWindow | null;
   readonly settings: BrowserWindow | null;
 }
@@ -136,6 +137,7 @@ export class CaptureProtectionController {
       'main',
       'hostToolbar',
       'chat',
+      'script',
       'sourcePicker',
       'settings',
     ];
@@ -167,6 +169,7 @@ export class CaptureProtectionController {
       'main',
       'hostToolbar',
       'chat',
+      'script',
       'sourcePicker',
       'settings',
     ];
@@ -216,6 +219,7 @@ export class CaptureProtectionController {
         main: isWinActuallyProtected('main'),
         hostToolbar: isWinActuallyProtected('hostToolbar'),
         chat: isWinActuallyProtected('chat'),
+        script: isWinActuallyProtected('script'),
         sourcePicker: isWinActuallyProtected('sourcePicker'),
         settings: isWinActuallyProtected('settings'),
       },

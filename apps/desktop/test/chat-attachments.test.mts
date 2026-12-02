@@ -6,6 +6,8 @@ import {
   MAX_CHAT_IMAGE_BYTES,
   SUPPORTED_CHAT_IMAGE_MIME_TYPES,
   chunkChatImagePayload,
+  extractClipboardImageFromPaste,
+  resolvePastedImageFilename,
   validateChatImageAttachment,
 } from '../src/shared/chat-attachments.ts';
 
@@ -98,4 +100,56 @@ test('ChatImageReassemblyBuffer.clear discards partial buffers on session end', 
   assert.equal(buffer.pendingCount, 1);
   buffer.clear();
   assert.equal(buffer.pendingCount, 0);
+});
+
+
+test('extractClipboardImageFromPaste handles screenshots, copied files, unsupported types, and preserves multiline text', () => {
+  // 1. Raw screenshot from clipboardData.items (no plain text)
+  const screenshotFile = { name: 'image.png', type: 'image/png', size: 1024 };
+  const res1 = extractClipboardImageFromPaste({
+    items: [{ kind: 'file', type: 'image/png', getAsFile: () => screenshotFile }],
+    files: [],
+    getData: () => '',
+  });
+  assert.equal(res1.kind, 'image');
+  if (res1.kind === 'image') {
+    assert.equal(res1.file, screenshotFile);
+    assert.equal(res1.suggestedName, 'pasted-image.png');
+  }
+
+  // 2. Copied JPEG file from File Explorer (clipboardData.files)
+  const copiedJpg = { name: 'diagram.jpg', type: 'image/jpeg', size: 4096 };
+  const res2 = extractClipboardImageFromPaste({
+    items: [],
+    files: [copiedJpg],
+    getData: () => '',
+  });
+  assert.equal(res2.kind, 'image');
+  if (res2.kind === 'image') {
+    assert.equal(res2.file, copiedJpg);
+    assert.equal(res2.suggestedName, 'diagram.jpg');
+  }
+
+  // 3. Mixed rich-text + image item from office/browser apps preserves multiline text paste
+  const res3 = extractClipboardImageFromPaste({
+    items: [
+      { kind: 'string', type: 'text/plain' },
+      { kind: 'file', type: 'image/png', getAsFile: () => screenshotFile },
+    ],
+    files: [],
+    getData: (fmt) => (fmt === 'text/plain' ? 'Line 1\nLine 2' : ''),
+  });
+  assert.equal(res3.kind, 'none');
+
+  // 4. Unsupported image format (e.g., image/bmp) surfaces clear unsupported_image result
+  const res4 = extractClipboardImageFromPaste({
+    items: [{ kind: 'file', type: 'image/bmp', getAsFile: () => ({ name: '', type: 'image/bmp', size: 512 }) }],
+    files: [],
+    getData: () => '',
+  });
+  assert.deepEqual(res4, { kind: 'unsupported_image', mimeType: 'image/bmp' });
+
+  // 5. Filename fallback helper
+  assert.equal(resolvePastedImageFilename('', 'image/jpeg'), 'pasted-image.jpg');
+  assert.equal(resolvePastedImageFilename('photo.webp', 'image/webp'), 'photo.webp');
 });
