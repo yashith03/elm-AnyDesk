@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { getSessionViewers, MAX_SESSION_VIEWERS } from '@elm/protocol';
 import {
   MAX_CHAT_IMAGE_BYTES,
   SUPPORTED_CHAT_IMAGE_MIME_TYPES,
   validateChatImageAttachment,
 } from '../shared/chat-attachments';
+import {
+  getChatBubbleColors,
+  resolveChatBubbleColorSlot,
+} from '../shared/chat-colors';
 import type {
   HostOverlayUiState,
   VolatileSessionUiState,
@@ -183,13 +188,16 @@ export function HostFloatingToolbarWindow(props: {
               : 'Device Sound (Not Approved)'
             : 'Device Sound (Ready)';
 
-  const peerMicTooltipLabel = overlay.peerMicActive
-    ? overlay.peerMicMutedLocally
-      ? 'Unmute Viewer Mic'
-      : 'Mute Viewer Mic'
-    : overlay.peerMicRequestPending
-      ? 'Waiting for Viewer…'
-      : 'Ask Viewer to Turn On Mic';
+  const viewerCount = overlay.viewers?.length ?? (overlay.sessionActive ? 1 : 0);
+  const pendingJoinCount = overlay.pendingIncomingInviteCount ?? 0;
+  const speakingCount = overlay.activeSpeakingViewerIds?.length ?? 0;
+  const peerMicGranted = Boolean(overlay.peerMicAccessGranted);
+
+  const peerMicTooltipLabel = peerMicGranted
+    ? speakingCount > 0
+      ? `Revoke All Viewer Mics (${speakingCount} speaking)`
+      : 'Revoke All Viewer Mics (Access Granted)'
+    : 'Allow All Viewer Mics';
 
   const shareTooltipLabel =
     controls?.myScreen.state === 'sharing'
@@ -256,6 +264,30 @@ export function HostFloatingToolbarWindow(props: {
             </span>
           );
         })()}
+
+        <span
+          className="viewer-count-pill no-drag"
+          data-testid="host-viewer-count-pill"
+          aria-label={`${viewerCount} of ${MAX_SESSION_VIEWERS} viewers connected`}
+        >
+          {viewerCount}/{MAX_SESSION_VIEWERS}
+        </span>
+
+        {pendingJoinCount > 0 && (
+          <button
+            type="button"
+            className="pending-join-badge no-drag"
+            data-testid="host-pending-join-badge"
+            aria-label={`${pendingJoinCount} incoming viewer request(s) — click to review`}
+            onClick={() =>
+              void window.elmDesktop.dispatchHostToolbarAction({
+                type: 'focus-main',
+              })
+            }
+          >
+            +{pendingJoinCount}
+          </button>
+        )}
 
         <div
           className="floating-drag-handle host-os-drag-handle"
@@ -407,7 +439,7 @@ export function HostFloatingToolbarWindow(props: {
           </button>
         </span>
 
-        {/* Peer / Viewer Mic (icon-only: request Viewer mic ON, or mute/unmute incoming Viewer mic) */}
+        {/* Peer / Viewer Mic (global Host toggle: grants access to ALL viewers / revokes from ALL viewers) */}
         <span
           className="host-tooltip-trigger no-drag"
           onPointerEnter={(e) =>
@@ -419,26 +451,14 @@ export function HostFloatingToolbarWindow(props: {
           <button
             type="button"
             data-testid="toolbar-peer-mic-btn"
-            data-state={
-              overlay.peerMicActive
-                ? overlay.peerMicMutedLocally
-                  ? 'muted'
-                  : 'active'
-                : overlay.peerMicRequestPending
-                  ? 'pending'
-                  : 'stopped'
-            }
+            data-state={peerMicGranted ? 'active' : 'stopped'}
             className={
-              overlay.peerMicActive && !overlay.peerMicMutedLocally
+              peerMicGranted
                 ? 'toolbar-icon-btn host-icon-only-btn no-drag active'
-                : overlay.peerMicActive && overlay.peerMicMutedLocally
-                  ? 'toolbar-icon-btn host-icon-only-btn no-drag muted-state'
-                  : 'toolbar-icon-btn host-icon-only-btn no-drag'
+                : 'toolbar-icon-btn host-icon-only-btn no-drag'
             }
             disabled={!controls}
-            aria-pressed={Boolean(
-              overlay.peerMicActive && !overlay.peerMicMutedLocally
-            )}
+            aria-pressed={peerMicGranted}
             aria-label={peerMicTooltipLabel}
             onFocus={(e) =>
               scheduleTooltip('peer-mic', peerMicTooltipLabel, e.currentTarget)
@@ -462,7 +482,7 @@ export function HostFloatingToolbarWindow(props: {
               strokeLinejoin="round"
               aria-hidden="true"
             >
-              {overlay.peerMicActive && !overlay.peerMicMutedLocally ? (
+              {peerMicGranted ? (
                 <>
                   <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
                   <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
@@ -1180,7 +1200,11 @@ export function PrivateChatPopupWindow(props: {
     >
       <header className="chat-popup-header host-os-drag-handle">
         <div className="chat-popup-title">
-          <strong>Private Chat</strong>
+          <strong>
+            {activeSession && getSessionViewers(activeSession).length >= 2
+              ? `Group Chat (${getSessionViewers(activeSession).length + 1})`
+              : 'Private Chat'}
+          </strong>
           <span
             className="muted"
             data-testid="floating-chat-status"
@@ -1189,6 +1213,38 @@ export function PrivateChatPopupWindow(props: {
             {chatStatus.label}
           </span>
         </div>
+        {activeSession && (
+          <div className="group-chat-legend no-drag" aria-label="Participants">
+            <span
+              className="group-chat-chip"
+              aria-label={`Host: ${activeSession.hostDisplayName}`}
+            >
+              <span
+                className="chat-sender-dot"
+                style={{
+                  backgroundColor: getChatBubbleColors(themeState.mode, 0).dot,
+                }}
+              />
+            </span>
+            {getSessionViewers(activeSession).map((v) => (
+              <span
+                key={v.accountId}
+                className="group-chat-chip"
+                aria-label={`Viewer: ${v.displayName}`}
+              >
+                <span
+                  className="chat-sender-dot"
+                  style={{
+                    backgroundColor: getChatBubbleColors(
+                      themeState.mode,
+                      v.colorSlot
+                    ).dot,
+                  }}
+                />
+              </span>
+            ))}
+          </div>
+        )}
         <div className="actions-row no-drag">
           <OverlayThemeToggleButton
             themeState={themeState}
@@ -1229,20 +1285,42 @@ export function PrivateChatPopupWindow(props: {
                 const status = isMine
                   ? messageStatuses[m.messageId] ?? 'sent'
                   : null;
+                const colorSlot = resolveChatBubbleColorSlot({
+                  explicitSlot: m.senderColorSlot,
+                  senderAccountId: m.senderAccountId,
+                  session: activeSession,
+                });
+                const bubbleColors = getChatBubbleColors(
+                  themeState.mode,
+                  colorSlot
+                );
+                const bubbleStyle = {
+                  '--chat-bubble-bg': bubbleColors.bg,
+                  '--chat-bubble-border': bubbleColors.border,
+                  '--chat-bubble-text': bubbleColors.text,
+                  '--chat-bubble-accent': bubbleColors.senderAccent,
+                } as React.CSSProperties;
                 return (
                   <div
                     key={m.messageId}
                     data-message-id={m.messageId}
                     data-incoming={isMine ? 'false' : 'true'}
-                    className={`chat-bubble ${
+                    data-sender-color={String(colorSlot)}
+                    style={bubbleStyle}
+                    className={`chat-bubble chat-color-coded ${
                       isMine ? 'chat-mine' : 'chat-theirs'
                     }`}
                   >
-                    {!isMine && (
-                      <div className="chat-meta">
-                        <strong>{m.senderDisplayName}</strong>
-                      </div>
-                    )}
+                    <div className="chat-meta">
+                      <span
+                        className="chat-sender-dot"
+                        style={{ backgroundColor: bubbleColors.dot }}
+                        aria-hidden="true"
+                      />
+                      <strong style={{ color: bubbleColors.senderAccent }}>
+                        {isMine ? 'You' : m.senderDisplayName}
+                      </strong>
+                    </div>
                     {m.text && <div className="chat-text">{m.text}</div>}
                     {imgUrl && (
                       <img

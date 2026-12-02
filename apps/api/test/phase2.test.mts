@@ -648,22 +648,23 @@ test('3. Invite flow edge cases: invalid codes, self-invites, offline owners, du
     deviceAudio: true,
   });
 
-  // --- EDGE CASE 9: Simultaneous / second accept rejected & one active 1:1 session per user enforced ---
-  const acceptCharlieRes = await worker.fetch!(
+  // --- EDGE CASE 9: Duplicate accept rejected & viewer cannot be joined by third peer ---
+  // Decline Charlie's pending invite so Charlie remains outside the session for Security Invariant C
+  const declineCharlieRes = await worker.fetch!(
     new Request(
       `https://api.elm.local/invites/${charlieInvite.inviteId}/respond`,
       {
         method: 'POST',
         headers: authHeaders(alice.token),
-        body: JSON.stringify({ action: 'accept' }),
+        body: JSON.stringify({ action: 'decline' }),
       }
     ),
     env,
     dummyCtx
   );
-  assert.equal(acceptCharlieRes.status, 409);
+  assert.equal(declineCharlieRes.status, 200);
 
-  // Duplicate accept on Bob's already accepted invite is also rejected
+  // Duplicate accept on Bob's already accepted invite is rejected
   const duplicateAcceptBobRes = await worker.fetch!(
     new Request(
       `https://api.elm.local/invites/${bobInvite.inviteId}/respond`,
@@ -682,20 +683,20 @@ test('3. Invite flow edge cases: invalid codes, self-invites, offline owners, du
     'INVITE_ALREADY_RESOLVED'
   );
 
-  // Charlie cannot send a new invite to Alice while Alice is in an active session with Bob
-  const inviteBusyAliceRes = await worker.fetch!(
+  // Charlie cannot send a connect invite to Bob while Bob is a viewer in Alice's session
+  const inviteViewerBobRes = await worker.fetch!(
     new Request('https://api.elm.local/invites', {
       method: 'POST',
       headers: authHeaders(charlie.token),
-      body: JSON.stringify({ friendCode: alice.account.friendCode }),
+      body: JSON.stringify({ friendCode: bob.account.friendCode }),
     }),
     env,
     dummyCtx
   );
-  assert.equal(inviteBusyAliceRes.status, 409);
+  assert.equal(inviteViewerBobRes.status, 409);
   assert.equal(
-    ((await inviteBusyAliceRes.json()) as { error: string }).error,
-    'USER_ALREADY_IN_ACTIVE_SESSION'
+    ((await inviteViewerBobRes.json()) as { error: string }).error,
+    'CANNOT_JOIN_VIEWER_SESSION'
   );
 
   // --- SECURITY INVARIANT C: Knowing the Friend Code (and even sessionId) CANNOT join an approved session ---
@@ -2108,6 +2109,225 @@ test('9. Automatic presence heartbeat, controllable 30s expiry, auth protection,
     dummyCtx
   );
   assert.equal(afterWindow.status, 200);
+});
+
+test('10. Multi-viewer sessions (max 4 viewers), targeted signaling, 1:1 vs multi-viewer leave/rejoin, and Host full teardown', async () => {
+  const env = createTestEnv();
+  const testAuth = new TestDoubleAuthProvider({
+    'code-host': { provider: 'github', providerSubject: 'host-multi-1', displayName: 'Host Alpha' },
+    'code-v1': { provider: 'github', providerSubject: 'viewer-multi-1', displayName: 'Viewer 1' },
+    'code-v2': { provider: 'github', providerSubject: 'viewer-multi-2', displayName: 'Viewer 2' },
+    'code-v3': { provider: 'github', providerSubject: 'viewer-multi-3', displayName: 'Viewer 3' },
+    'code-v4': { provider: 'github', providerSubject: 'viewer-multi-4', displayName: 'Viewer 4' },
+    'code-v5': { provider: 'github', providerSubject: 'viewer-multi-5', displayName: 'Viewer 5' },
+  });
+  const worker = createApiWorker({ authAdapterFactory: () => testAuth });
+  const authHeaders = (token: string) => ({
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  });
+
+  const host = await signInViaBrowserFlow(worker, env, 'code-host');
+  const v1 = await signInViaBrowserFlow(worker, env, 'code-v1');
+  const v2 = await signInViaBrowserFlow(worker, env, 'code-v2');
+  const v3 = await signInViaBrowserFlow(worker, env, 'code-v3');
+  const v4 = await signInViaBrowserFlow(worker, env, 'code-v4');
+  const v5 = await signInViaBrowserFlow(worker, env, 'code-v5');
+
+  const connectOnline = async (token: string) => {
+    const res = await worker.fetch!(
+      new Request('https://api.elm.local/presence/connect', {
+        method: 'POST',
+        headers: authHeaders(token),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(res.status, 200);
+  };
+  for (const user of [host, v1, v2, v3, v4, v5]) {
+    await connectOnline(user.token);
+  }
+
+  const sendInviteAndAccept = async (viewer: typeof v1) => {
+    const invRes = await worker.fetch!(
+      new Request('https://api.elm.local/invites', {
+        method: 'POST',
+        headers: authHeaders(viewer.token),
+        body: JSON.stringify({ friendCode: host.account.friendCode }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(invRes.status, 201);
+    const invBody = (await invRes.json()) as { invite: InviteSummary };
+    const accRes = await worker.fetch!(
+      new Request(`https://api.elm.local/invites/${invBody.invite.inviteId}/respond`, {
+        method: 'POST',
+        headers: authHeaders(host.token),
+        body: JSON.stringify({
+          action: 'accept',
+          mediaSelection: { screenVideo: true, microphoneAudio: false, deviceAudio: false },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(accRes.status, 200);
+    return (await accRes.json()) as { session: ApprovedSessionSummary };
+  };
+
+  // 1. 1:1 rule: Host + V1 -> V1 disconnects -> entire session ends for BOTH
+  const { session: oneToOne } = await sendInviteAndAccept(v1);
+  assert.equal(oneToOne.viewers?.length, 1);
+  const v1Disconnect = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/disconnect', {
+      method: 'POST',
+      headers: authHeaders(v1.token),
+      body: JSON.stringify({ sessionId: oneToOne.sessionId }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(v1Disconnect.status, 200);
+  const hostStateAfter1to1 = (await (
+    await worker.fetch!(
+      new Request('https://api.elm.local/presence/state', {
+        method: 'GET',
+        headers: authHeaders(host.token),
+      }),
+      env,
+      dummyCtx
+    )
+  ).json()) as { snapshot: PresenceStateSnapshot };
+  assert.equal(hostStateAfter1to1.snapshot.activeSession, null);
+
+  // 2. Multi-viewer: Host accepts V1, V2, V3, V4 into the same sessionId with distinct colorSlots 1..4
+  const { session: s1 } = await sendInviteAndAccept(v1);
+  const { session: s2 } = await sendInviteAndAccept(v2);
+  const { session: s3 } = await sendInviteAndAccept(v3);
+  const { session: s4 } = await sendInviteAndAccept(v4);
+  assert.equal(s2.sessionId, s1.sessionId);
+  assert.equal(s3.sessionId, s1.sessionId);
+  assert.equal(s4.sessionId, s1.sessionId);
+  assert.deepEqual(
+    s4.viewers?.map((v) => v.colorSlot),
+    [1, 2, 3, 4]
+  );
+
+  // 3. 5th viewer is rejected with 409 SESSION_VIEWER_LIMIT_REACHED
+  const v5InvRes = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(v5.token),
+      body: JSON.stringify({ friendCode: host.account.friendCode }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(v5InvRes.status, 409);
+  assert.equal(
+    ((await v5InvRes.json()) as { error: string }).error,
+    'SESSION_VIEWER_LIMIT_REACHED'
+  );
+
+  // 4. Targeted signaling delivers strictly to the intended viewer
+  const sigV3Res = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/signal', {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({
+        sessionId: s4.sessionId,
+        targetAccountId: v3.account.accountId,
+        payload: { type: 'offer', sdp: 'v=0-offer-for-v3', activeTracks: [] },
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(sigV3Res.status, 200);
+  const v2Poll = (await (
+    await worker.fetch!(
+      new Request(`https://api.elm.local/sessions/signals?sessionId=${s4.sessionId}&afterSeq=0`, {
+        method: 'GET',
+        headers: authHeaders(v2.token),
+      }),
+      env,
+      dummyCtx
+    )
+  ).json()) as { signals: WebRtcSignalEnvelope[] };
+  const v3Poll = (await (
+    await worker.fetch!(
+      new Request(`https://api.elm.local/sessions/signals?sessionId=${s4.sessionId}&afterSeq=0`, {
+        method: 'GET',
+        headers: authHeaders(v3.token),
+      }),
+      env,
+      dummyCtx
+    )
+  ).json()) as { signals: WebRtcSignalEnvelope[] };
+  assert.equal(v2Poll.signals.length, 0);
+  assert.equal(v3Poll.signals.length, 1);
+  assert.equal(v3Poll.signals[0].targetAccountId, v3.account.accountId);
+
+  // 5. Viewer 2 leaves multi-viewer session -> only Viewer 2 leaves; Host + V1/V3/V4 remain; Viewer 2 can rejoin!
+  const v2Leave = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/disconnect', {
+      method: 'POST',
+      headers: authHeaders(v2.token),
+      body: JSON.stringify({ sessionId: s4.sessionId }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(v2Leave.status, 200);
+  const hostStateAfterV2Leave = (await (
+    await worker.fetch!(
+      new Request('https://api.elm.local/presence/state', {
+        method: 'GET',
+        headers: authHeaders(host.token),
+      }),
+      env,
+      dummyCtx
+    )
+  ).json()) as { snapshot: PresenceStateSnapshot };
+  assert.equal(hostStateAfterV2Leave.snapshot.activeSession?.sessionId, s4.sessionId);
+  assert.equal(hostStateAfterV2Leave.snapshot.activeSession?.viewers?.length, 3);
+
+  // Viewer 2 rejoins the still-active session and gets the freed colorSlot 2
+  const { session: sRejoin } = await sendInviteAndAccept(v2);
+  assert.equal(sRejoin.sessionId, s4.sessionId);
+  assert.equal(sRejoin.viewers?.length, 4);
+  const rejoinedV2 = sRejoin.viewers?.find((v) => v.accountId === v2.account.accountId);
+  assert.equal(rejoinedV2?.colorSlot, 2);
+
+  // 6. Host ends session -> terminates for Host and all 4 viewers; stale signal returns 409 SESSION_ALREADY_ENDED
+  const hostEnd = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/disconnect', {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ sessionId: s4.sessionId }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(hostEnd.status, 200);
+  for (const viewer of [v1, v2, v3, v4]) {
+    const staleSig = await worker.fetch!(
+      new Request('https://api.elm.local/sessions/signal', {
+        method: 'POST',
+        headers: authHeaders(viewer.token),
+        body: JSON.stringify({
+          sessionId: s4.sessionId,
+          payload: { type: 'answer', sdp: 'stale' },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(staleSig.status, 409);
+    assert.equal(((await staleSig.json()) as { error: string }).error, 'SESSION_ALREADY_ENDED');
+  }
 });
 
 

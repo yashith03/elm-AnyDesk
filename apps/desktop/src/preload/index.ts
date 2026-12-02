@@ -146,6 +146,7 @@ const bridge: ElmDesktopBridge = Object.freeze({
   sendSessionSignal: (params: {
     sessionId: string;
     senderAccountId?: string;
+    targetAccountId?: string;
     payload: WebRtcSignalPayload;
   }) => ipcRenderer.invoke('elm:sessions-send-signal', params),
   pollSessionSignals: (params: {

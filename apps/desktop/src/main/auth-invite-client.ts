@@ -2828,6 +2828,7 @@ export class DesktopAuthAndInviteController {
   public async sendSessionSignal(params: {
     sessionId: string;
     senderAccountId?: string;
+    targetAccountId?: string;
     payload: WebRtcSignalPayload;
   }): Promise<
     ApiActionResult<{
@@ -2846,6 +2847,9 @@ export class DesktopAuthAndInviteController {
         body: JSON.stringify({
           sessionId: params.sessionId,
           signalType: params.payload.type,
+          ...(params.targetAccountId
+            ? { targetAccountId: params.targetAccountId }
+            : {}),
           payload: params.payload,
         }),
       });
@@ -2925,7 +2929,7 @@ export class DesktopAuthAndInviteController {
 
     const targetAccountId =
       senderId === session.hostAccountId
-        ? session.guestAccountId
+        ? params.targetAccountId || session.guestAccountId
         : session.hostAccountId;
 
     this.signalSequence += 1;

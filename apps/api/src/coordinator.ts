@@ -1,10 +1,12 @@
 import {
   DEFAULT_LIVENESS_CONFIG,
   INVITE_TIMEOUT_MS,
+  MAX_SESSION_VIEWERS,
   PRESENCE_LOOKUP_RATE_LIMIT_MAX_REQUESTS,
   PRESENCE_LOOKUP_RATE_LIMIT_WINDOW_MS,
   PRESENCE_STALE_TIMEOUT_MS,
   sanitizeHostMediaSelection,
+  VIEWER_COLOR_SLOTS,
   type AccountProfile,
   type ApprovedSessionSummary,
   type CoordinatorServerEvent,
@@ -16,6 +18,8 @@ import {
   type ProtocolErrorCode,
   type SessionTeardownReceipt,
   type SessionTerminationReason,
+  type SessionViewerSummary,
+  type ViewerColorSlot,
   type WebRtcSignalEnvelope,
   type WebRtcSignalPayload,
 } from '@elm/protocol';
@@ -51,11 +55,22 @@ interface ActiveSessionRow extends Record<string, SqlStorageValue> {
   last_guest_heartbeat_at: string;
 }
 
+interface ActiveSessionViewerRow extends Record<string, SqlStorageValue> {
+  session_id: string;
+  viewer_account_id: string;
+  viewer_friend_code: string;
+  viewer_display_name: string;
+  color_slot: number;
+  joined_at: string;
+  last_heartbeat_at: string;
+}
+
 interface TerminatedSessionRow extends Record<string, SqlStorageValue> {
   session_id: string;
   invite_id: string;
   host_account_id: string;
   guest_account_id: string;
+  viewer_account_ids_json: string | null;
   reason: string;
   sub_reason: string;
   initiated_by_account_id: string | null;
@@ -107,7 +122,10 @@ function mapInviteRow(row: InviteRow): InviteSummary {
   };
 }
 
-function mapSessionRow(row: ActiveSessionRow): ApprovedSessionSummary {
+function mapSessionRow(
+  row: ActiveSessionRow,
+  viewerRows?: readonly ActiveSessionViewerRow[]
+): ApprovedSessionSummary {
   let media: HostMediaSelection = {
     screenVideo: false,
     microphoneAudio: false,
@@ -120,15 +138,40 @@ function mapSessionRow(row: ActiveSessionRow): ApprovedSessionSummary {
   } catch {
     // Use safe default OFF
   }
+  const viewers: SessionViewerSummary[] =
+    viewerRows && viewerRows.length > 0
+      ? viewerRows.map((v) => ({
+          accountId: v.viewer_account_id,
+          friendCode: v.viewer_friend_code,
+          displayName: v.viewer_display_name,
+          colorSlot: (
+            v.color_slot >= 1 && v.color_slot <= 4 ? v.color_slot : 1
+          ) as ViewerColorSlot,
+          joinedAt: v.joined_at,
+        }))
+      : row.guest_account_id
+      ? [
+          {
+            accountId: row.guest_account_id,
+            friendCode: row.guest_friend_code,
+            displayName: row.guest_display_name,
+            colorSlot: 1,
+            joinedAt: row.created_at,
+          },
+        ]
+      : [];
+  const primary = viewers[0];
   return {
     sessionId: row.session_id,
     inviteId: row.invite_id,
     hostAccountId: row.host_account_id,
     hostFriendCode: row.host_friend_code,
     hostDisplayName: row.host_display_name,
-    guestAccountId: row.guest_account_id,
-    guestFriendCode: row.guest_friend_code,
-    guestDisplayName: row.guest_display_name,
+    guestAccountId: primary?.accountId ?? row.guest_account_id,
+    guestFriendCode: primary?.friendCode ?? row.guest_friend_code,
+    guestDisplayName: primary?.displayName ?? row.guest_display_name,
+    viewers,
+    maxViewers: MAX_SESSION_VIEWERS,
     hostMediaSelection: media,
     createdAt: row.created_at,
   };
@@ -214,11 +257,23 @@ export class SignalingCoordinator implements DurableObject {
         last_guest_heartbeat_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS active_session_viewers (
+        session_id TEXT NOT NULL,
+        viewer_account_id TEXT NOT NULL UNIQUE,
+        viewer_friend_code TEXT NOT NULL,
+        viewer_display_name TEXT NOT NULL,
+        color_slot INTEGER NOT NULL,
+        joined_at TEXT NOT NULL,
+        last_heartbeat_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, viewer_account_id)
+      );
+
       CREATE TABLE IF NOT EXISTS terminated_sessions (
         session_id TEXT PRIMARY KEY,
         invite_id TEXT NOT NULL,
         host_account_id TEXT NOT NULL,
         guest_account_id TEXT NOT NULL,
+        viewer_account_ids_json TEXT NOT NULL DEFAULT '[]',
         reason TEXT NOT NULL,
         sub_reason TEXT NOT NULL,
         initiated_by_account_id TEXT,
@@ -243,6 +298,7 @@ export class SignalingCoordinator implements DurableObject {
       `ALTER TABLE invites ADD COLUMN intent TEXT NOT NULL DEFAULT 'connect'`,
       `ALTER TABLE invites ADD COLUMN host_media_selection_json TEXT NOT NULL DEFAULT '{}'`,
       `ALTER TABLE invites ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE terminated_sessions ADD COLUMN viewer_account_ids_json TEXT NOT NULL DEFAULT '[]'`,
     ]) {
       try {
         sql.exec(stmt);
@@ -366,11 +422,68 @@ export class SignalingCoordinator implements DurableObject {
     }
   }
 
+  private getSessionViewerRows(sessionId: string): ActiveSessionViewerRow[] {
+    this.ensureSchema();
+    return this.state.storage.sql
+      .exec<ActiveSessionViewerRow>(
+        `SELECT * FROM active_session_viewers
+         WHERE session_id = ?
+         ORDER BY color_slot ASC, joined_at ASC`,
+        sessionId
+      )
+      .toArray();
+  }
+
+  private hydrateSessionRow(row: ActiveSessionRow): ApprovedSessionSummary {
+    const viewers = this.getSessionViewerRows(row.session_id);
+    return mapSessionRow(row, viewers);
+  }
+
+  private isSessionParticipant(
+    session: ApprovedSessionSummary,
+    accountId: string
+  ): boolean {
+    if (session.hostAccountId === accountId) return true;
+    const viewers = session.viewers ?? [];
+    if (viewers.some((v) => v.accountId === accountId)) return true;
+    return session.guestAccountId === accountId;
+  }
+
+  private isTerminatedSessionParticipant(
+    row: TerminatedSessionRow,
+    accountId: string
+  ): boolean {
+    if (row.host_account_id === accountId || row.guest_account_id === accountId) {
+      return true;
+    }
+    if (row.viewer_account_ids_json) {
+      try {
+        const ids = JSON.parse(row.viewer_account_ids_json) as unknown;
+        if (Array.isArray(ids) && ids.includes(accountId)) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed JSON
+      }
+    }
+    return false;
+  }
+
+  private allocateViewerColorSlot(sessionId: string): ViewerColorSlot | null {
+    const used = new Set(
+      this.getSessionViewerRows(sessionId).map((r) => r.color_slot)
+    );
+    for (const slot of VIEWER_COLOR_SLOTS) {
+      if (!used.has(slot)) return slot;
+    }
+    return null;
+  }
+
   private getActiveSessionForAccount(
     accountId: string
   ): ApprovedSessionSummary | null {
     this.ensureSchema();
-    const rows = this.state.storage.sql
+    const hostRows = this.state.storage.sql
       .exec<ActiveSessionRow>(
         `SELECT * FROM active_sessions
          WHERE host_account_id = ? OR guest_account_id = ?
@@ -379,7 +492,29 @@ export class SignalingCoordinator implements DurableObject {
         accountId
       )
       .toArray();
-    return rows.length > 0 ? mapSessionRow(rows[0]) : null;
+    if (hostRows.length > 0) {
+      return this.hydrateSessionRow(hostRows[0]);
+    }
+    const viewerRows = this.state.storage.sql
+      .exec<{ session_id: string }>(
+        `SELECT session_id FROM active_session_viewers
+         WHERE viewer_account_id = ?
+         LIMIT 1`,
+        accountId
+      )
+      .toArray();
+    if (viewerRows.length > 0) {
+      const sessRows = this.state.storage.sql
+        .exec<ActiveSessionRow>(
+          `SELECT * FROM active_sessions WHERE session_id = ? LIMIT 1`,
+          viewerRows[0].session_id
+        )
+        .toArray();
+      if (sessRows.length > 0) {
+        return this.hydrateSessionRow(sessRows[0]);
+      }
+    }
+    return null;
   }
 
   private getPendingIncomingInvites(accountId: string): InviteSummary[] {
@@ -500,14 +635,130 @@ export class SignalingCoordinator implements DurableObject {
   }
 
   /**
+   * Removes a single viewer from an active multi-viewer session (when >= 2 viewers
+   * are connected), leaving the Host and remaining viewers connected and allowing
+   * the departing viewer to rejoin later via a fresh invite + Host Accept.
+   */
+  private removeViewerFromMultiSession(params: {
+    active: ActiveSessionRow;
+    viewerAccountId: string;
+    reason: SessionTerminationReason;
+    subReason: string;
+    detectionTimeMs?: number;
+  }): {
+    ok: true;
+    status: 200;
+    disconnected: true;
+    alreadyEnded: false;
+    sessionId: string;
+    receipt: SessionTeardownReceipt;
+    updatedSession: ApprovedSessionSummary;
+  } {
+    const sql = this.state.storage.sql;
+    const now = new Date(this.now()).toISOString();
+    const detectionTimeMs = Math.max(1, Math.round(params.detectionTimeMs ?? 1));
+
+    sql.exec(
+      `DELETE FROM active_session_viewers
+       WHERE session_id = ? AND viewer_account_id = ?`,
+      params.active.session_id,
+      params.viewerAccountId
+    );
+    sql.exec(
+      `DELETE FROM session_signals
+       WHERE session_id = ?
+         AND (sender_account_id = ? OR target_account_id = ?)`,
+      params.active.session_id,
+      params.viewerAccountId,
+      params.viewerAccountId
+    );
+
+    const remainingViewers = this.getSessionViewerRows(params.active.session_id);
+    if (
+      params.active.guest_account_id === params.viewerAccountId &&
+      remainingViewers.length > 0
+    ) {
+      const nextPrimary = remainingViewers[0];
+      sql.exec(
+        `UPDATE active_sessions
+         SET guest_account_id = ?,
+             guest_friend_code = ?,
+             guest_display_name = ?,
+             last_guest_heartbeat_at = ?
+         WHERE session_id = ?`,
+        nextPrimary.viewer_account_id,
+        nextPrimary.viewer_friend_code,
+        nextPrimary.viewer_display_name,
+        nextPrimary.last_heartbeat_at,
+        params.active.session_id
+      );
+    }
+
+    const refreshedRows = sql
+      .exec<ActiveSessionRow>(
+        `SELECT * FROM active_sessions WHERE session_id = ? LIMIT 1`,
+        params.active.session_id
+      )
+      .toArray();
+    const updatedSession = this.hydrateSessionRow(
+      refreshedRows[0] ?? params.active
+    );
+
+    const receipt: SessionTeardownReceipt = {
+      sessionId: params.active.session_id,
+      reason: params.reason,
+      subReason: params.subReason,
+      initiatedByAccountId: params.viewerAccountId,
+      terminatedAt: now,
+      alreadyEnded: false,
+      duplicateCallCount: 0,
+      hostTracksStoppedCount: 0,
+      peerConnectionsClosed: true,
+      dataChannelsClosed: true,
+      guestViewerCleared: true,
+      permissionsInvalidated: true,
+      signalingMembershipInvalidated: true,
+      detectionTimeMs,
+    };
+
+    // Notify departing viewer that their view has ended
+    this.sendEventToAccount(params.viewerAccountId, {
+      type: 'session:ended',
+      sessionId: params.active.session_id,
+      reason: params.reason,
+      subReason: params.subReason,
+      receipt,
+    });
+
+    // Notify Host and remaining viewers that only this viewer left
+    const leftEvent: CoordinatorServerEvent = {
+      type: 'session:viewer-left',
+      session: updatedSession,
+      viewerAccountId: params.viewerAccountId,
+      reason: params.reason,
+      subReason: params.subReason,
+    };
+    this.sendEventToAccount(params.active.host_account_id, leftEvent);
+    for (const v of remainingViewers) {
+      this.sendEventToAccount(v.viewer_account_id, leftEvent);
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      disconnected: true,
+      alreadyEnded: false,
+      sessionId: params.active.session_id,
+      receipt,
+      updatedSession,
+    };
+  }
+
+  /**
    * Unified idempotent session teardown path in SignalingCoordinator.
-   * Called on:
-   * - User A or User B top-bar Disconnect ('user_top_bar_disconnect')
-   * - App close / quit ('app_closed')
-   * - Detected connection loss / liveness timeout / sleep ('connection_lost')
-   * Invalidates session permissions and signaling membership, records a tombstone
-   * in `terminated_sessions` so stale events are rejected with `SESSION_ALREADY_ENDED`,
-   * and guarantees duplicate teardown calls succeed idempotently.
+   * - In 1:1 (1 Host + 1 Viewer): either participant ends the entire session for both.
+   * - In Multi-Viewer (1 Host + 2..4 Viewers): only the Host ends the session for everyone;
+   *   a Viewer disconnecting removes only themselves and allows them to rejoin later.
    */
   private teardownSessionIdempotent(params: {
     sessionId?: string;
@@ -515,6 +766,7 @@ export class SignalingCoordinator implements DurableObject {
     reason: SessionTerminationReason;
     subReason?: string;
     detectionTimeMs?: number;
+    forceFullTeardown?: boolean;
   }):
     | {
         ok: true;
@@ -544,15 +796,15 @@ export class SignalingCoordinator implements DurableObject {
         const lastTerminated = sql
           .exec<TerminatedSessionRow>(
             `SELECT * FROM terminated_sessions
-             WHERE host_account_id = ? OR guest_account_id = ?
              ORDER BY rowid DESC
-             LIMIT 1`,
-            params.callerAccountId,
-            params.callerAccountId
+             LIMIT 20`
           )
-          .toArray();
-        if (lastTerminated.length > 0) {
-          targetSessionId = lastTerminated[0].session_id;
+          .toArray()
+          .find((row) =>
+            this.isTerminatedSessionParticipant(row, params.callerAccountId!)
+          );
+        if (lastTerminated) {
+          targetSessionId = lastTerminated.session_id;
         }
       }
     }
@@ -576,23 +828,62 @@ export class SignalingCoordinator implements DurableObject {
 
     if (activeRows.length > 0) {
       const active = activeRows[0];
+      const viewerRows = this.getSessionViewerRows(active.session_id);
+      const hydrated = mapSessionRow(active, viewerRows);
       if (
         params.callerAccountId &&
-        active.host_account_id !== params.callerAccountId &&
-        active.guest_account_id !== params.callerAccountId
+        !this.isSessionParticipant(hydrated, params.callerAccountId)
       ) {
         return {
           ok: false,
           status: 403,
           code: 'UNAUTHORIZED_SESSION_PARTICIPANT',
-          message: 'Caller is not an approved participant of this 1:1 session.',
+          message: 'Caller is not an approved participant of this session.',
         };
       }
 
-      const now = new Date(this.now()).toISOString();
       const subReason = params.subReason || params.reason;
-      const detectionTimeMs = Math.max(1, Math.round(params.detectionTimeMs ?? 1));
+      const isCallerViewer =
+        Boolean(params.callerAccountId) &&
+        params.callerAccountId !== active.host_account_id;
 
+      // Multi-viewer rule: when 2+ viewers are active, a viewer leaving removes only themselves
+      if (
+        isCallerViewer &&
+        !params.forceFullTeardown &&
+        viewerRows.length >= 2
+      ) {
+        const partial = this.removeViewerFromMultiSession({
+          active,
+          viewerAccountId: params.callerAccountId!,
+          reason: params.reason,
+          subReason,
+          detectionTimeMs: params.detectionTimeMs,
+        });
+        return {
+          ok: true,
+          status: 200,
+          disconnected: true,
+          alreadyEnded: false,
+          sessionId: partial.sessionId,
+          receipt: partial.receipt,
+        };
+      }
+
+      // Full session teardown (Host ended, or 1:1 session where sole viewer ended)
+      const now = new Date(this.now()).toISOString();
+      const detectionTimeMs = Math.max(1, Math.round(params.detectionTimeMs ?? 1));
+      const allViewerIds = Array.from(
+        new Set([
+          ...viewerRows.map((v) => v.viewer_account_id),
+          ...(active.guest_account_id ? [active.guest_account_id] : []),
+        ])
+      );
+
+      sql.exec(
+        `DELETE FROM active_session_viewers WHERE session_id = ?`,
+        active.session_id
+      );
       sql.exec(
         `DELETE FROM active_sessions WHERE session_id = ?`,
         active.session_id
@@ -608,19 +899,21 @@ export class SignalingCoordinator implements DurableObject {
           invite_id,
           host_account_id,
           guest_account_id,
+          viewer_account_ids_json,
           reason,
           sub_reason,
           initiated_by_account_id,
           terminated_at,
           duplicate_call_count,
           detection_time_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         ON CONFLICT(session_id) DO UPDATE SET
           duplicate_call_count = terminated_sessions.duplicate_call_count + 1`,
         active.session_id,
         active.invite_id,
         active.host_account_id,
         active.guest_account_id,
+        JSON.stringify(allViewerIds),
         params.reason,
         subReason,
         params.callerAccountId ?? null,
@@ -633,6 +926,7 @@ export class SignalingCoordinator implements DurableObject {
         invite_id: active.invite_id,
         host_account_id: active.host_account_id,
         guest_account_id: active.guest_account_id,
+        viewer_account_ids_json: JSON.stringify(allViewerIds),
         reason: params.reason,
         sub_reason: subReason,
         initiated_by_account_id: params.callerAccountId ?? null,
@@ -649,13 +943,15 @@ export class SignalingCoordinator implements DurableObject {
         subReason,
         receipt,
       });
-      this.sendEventToAccount(active.guest_account_id, {
-        type: 'session:ended',
-        sessionId: active.session_id,
-        reason: params.reason,
-        subReason,
-        receipt,
-      });
+      for (const viewerId of allViewerIds) {
+        this.sendEventToAccount(viewerId, {
+          type: 'session:ended',
+          sessionId: active.session_id,
+          reason: params.reason,
+          subReason,
+          receipt,
+        });
+      }
 
       return {
         ok: true,
@@ -679,8 +975,7 @@ export class SignalingCoordinator implements DurableObject {
       const term = termRows[0];
       if (
         params.callerAccountId &&
-        term.host_account_id !== params.callerAccountId &&
-        term.guest_account_id !== params.callerAccountId
+        !this.isTerminatedSessionParticipant(term, params.callerAccountId)
       ) {
         return {
           ok: false,
@@ -783,14 +1078,40 @@ export class SignalingCoordinator implements DurableObject {
   private recordAndDeliverSignal(
     session: ApprovedSessionSummary,
     senderAccountId: string,
-    payload: WebRtcSignalPayload
-  ): WebRtcSignalEnvelope {
+    payload: WebRtcSignalPayload,
+    explicitTargetAccountId?: string
+  ): WebRtcSignalEnvelope | { error: ProtocolErrorCode; message: string } {
     this.ensureSchema();
     const sql = this.state.storage.sql;
-    const targetAccountId =
-      senderAccountId === session.hostAccountId
-        ? session.guestAccountId
-        : session.hostAccountId;
+    let targetAccountId: string;
+    if (senderAccountId === session.hostAccountId) {
+      const viewers = session.viewers ?? [];
+      if (explicitTargetAccountId) {
+        const match = viewers.find(
+          (v) => v.accountId === explicitTargetAccountId
+        );
+        if (!match) {
+          return {
+            error: 'UNAUTHORIZED_SESSION_PARTICIPANT',
+            message:
+              'Target viewer is not an active participant of this session.',
+          };
+        }
+        targetAccountId = match.accountId;
+      } else if (viewers.length === 1) {
+        targetAccountId = viewers[0].accountId;
+      } else if (session.guestAccountId && viewers.length === 0) {
+        targetAccountId = session.guestAccountId;
+      } else {
+        return {
+          error: 'INVALID_SIGNAL_PAYLOAD',
+          message:
+            'Host must specify targetAccountId when signaling in a multi-viewer session.',
+        };
+      }
+    } else {
+      targetAccountId = session.hostAccountId;
+    }
     const signalId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
 
@@ -983,16 +1304,13 @@ export class SignalingCoordinator implements DurableObject {
 
         if (terminatedRows.length > 0) {
           const term = terminatedRows[0];
-          if (
-            term.host_account_id !== callerAccountId &&
-            term.guest_account_id !== callerAccountId
-          ) {
+          if (!this.isTerminatedSessionParticipant(term, callerAccountId)) {
             return {
               allowed: false,
               status: 403,
               code: 'UNAUTHORIZED_SESSION_PARTICIPANT',
               message:
-                'Caller is not an approved participant of this 1:1 session. Knowing a Friend Code cannot join an approved session.',
+                'Caller is not an approved participant of this session. Knowing a Friend Code cannot join an approved session.',
             };
           }
           return {
@@ -1012,23 +1330,20 @@ export class SignalingCoordinator implements DurableObject {
         };
       }
 
-      const session = rows[0];
-      if (
-        session.host_account_id !== callerAccountId &&
-        session.guest_account_id !== callerAccountId
-      ) {
+      const session = this.hydrateSessionRow(rows[0]);
+      if (!this.isSessionParticipant(session, callerAccountId)) {
         return {
           allowed: false,
           status: 403,
           code: 'UNAUTHORIZED_SESSION_PARTICIPANT',
           message:
-            'Caller is not an approved participant of this 1:1 session. Knowing a Friend Code cannot join an approved session.',
+            'Caller is not an approved participant of this session. Knowing a Friend Code cannot join an approved session.',
         };
       }
 
       return {
         allowed: true,
-        session: mapSessionRow(session),
+        session,
       };
     }
 
@@ -1187,27 +1502,66 @@ export class SignalingCoordinator implements DurableObject {
         this.markAccountOnline(requester);
       }
 
-      // 3. Enforce one active 1:1 session per user (check both requester and target)
+      // 3. Enforce multi-viewer session membership & viewer cap (1 Host + up to MAX_SESSION_VIEWERS)
       const requesterActiveSession = this.getActiveSessionForAccount(
         requester.accountId
       );
-      if (requesterActiveSession) {
-        return errorResponse(
-          409,
-          'USER_ALREADY_IN_ACTIVE_SESSION',
-          'You are already in an active 1:1 session. Disconnect first before sending a new invite.'
-        );
-      }
-
       const targetActiveSession = this.getActiveSessionForAccount(
         target.accountId
       );
-      if (targetActiveSession) {
-        return errorResponse(
-          409,
-          'USER_ALREADY_IN_ACTIVE_SESSION',
-          'The owner of this Friend Code is already in another active 1:1 session.'
-        );
+
+      if (intent === 'connect') {
+        // Requester wants to join Target's screen as a Viewer
+        if (requesterActiveSession) {
+          return errorResponse(
+            409,
+            'USER_ALREADY_IN_ACTIVE_SESSION',
+            'You are already in an active session. Leave or disconnect first before sending a new invite.'
+          );
+        }
+        if (targetActiveSession) {
+          if (targetActiveSession.hostAccountId !== target.accountId) {
+            return errorResponse(
+              409,
+              'CANNOT_JOIN_VIEWER_SESSION',
+              'That peer is currently viewing another session and is not hosting.'
+            );
+          }
+          const viewerCount = (targetActiveSession.viewers ?? []).length;
+          if (viewerCount >= MAX_SESSION_VIEWERS) {
+            return errorResponse(
+              409,
+              'SESSION_VIEWER_LIMIT_REACHED',
+              `This host session already has the maximum of ${MAX_SESSION_VIEWERS} viewers connected.`
+            );
+          }
+        }
+      } else {
+        // intent === 'invite': Requester (Host) invites Target to view their screen
+        if (requesterActiveSession) {
+          if (requesterActiveSession.hostAccountId !== requester.accountId) {
+            return errorResponse(
+              409,
+              'USER_ALREADY_IN_ACTIVE_SESSION',
+              'You are currently a viewer in another session. Leave first before inviting viewers.'
+            );
+          }
+          const viewerCount = (requesterActiveSession.viewers ?? []).length;
+          if (viewerCount >= MAX_SESSION_VIEWERS) {
+            return errorResponse(
+              409,
+              'SESSION_VIEWER_LIMIT_REACHED',
+              `Your session already has the maximum of ${MAX_SESSION_VIEWERS} viewers connected.`
+            );
+          }
+        }
+        if (targetActiveSession) {
+          return errorResponse(
+            409,
+            'USER_ALREADY_IN_ACTIVE_SESSION',
+            'The target peer is already in another active session.'
+          );
+        }
       }
 
       // 4. Offline owner check
@@ -1488,70 +1842,8 @@ export class SignalingCoordinator implements DurableObject {
       }
 
       // action === 'accept'
-      // 3. Enforce one active 1:1 session per user & simultaneous accept race protection
-      const hostExistingSession = this.getActiveSessionForAccount(
-        inviteRow.target_account_id
-      );
-      if (hostExistingSession) {
-        return errorResponse(
-          409,
-          'USER_ALREADY_IN_ACTIVE_SESSION',
-          'Host is already in an active 1:1 session. Only one active session per user is permitted.'
-        );
-      }
-
-      const guestExistingSession = this.getActiveSessionForAccount(
-        inviteRow.requester_account_id
-      );
-      if (guestExistingSession) {
-        sql.exec(
-          `UPDATE invites SET status = 'cancelled', resolved_at = ? WHERE invite_id = ?`,
-          now,
-          inviteRow.invite_id
-        );
-        return errorResponse(
-          409,
-          'USER_ALREADY_IN_ACTIVE_SESSION',
-          'Requester is already in another active 1:1 session.'
-        );
-      }
-
-      // 4. Verify requester is still online
-      if (!this.isAccountOnline(inviteRow.requester_account_id)) {
-        sql.exec(
-          `UPDATE invites SET status = 'cancelled', resolved_at = ? WHERE invite_id = ?`,
-          now,
-          inviteRow.invite_id
-        );
-        return errorResponse(
-          409,
-          'TARGET_OFFLINE',
-          'The requester went offline before the invite was accepted.'
-        );
-      }
-
-      // 5. Role & media consent assignment based on request intent:
-      // - 'connect': target is Host, requester is Viewer (target chooses HostMediaSelection)
-      // - 'invite':  requester (sender) is Host, target (recipient) is Viewer
+      // 3. Determine Host vs Viewer role first, then validate multi-viewer capacity
       const isReverseInvite = inviteRow.intent === 'invite';
-      let hostPresetSelection: Partial<HostMediaSelection> | undefined;
-      if (isReverseInvite) {
-        try {
-          hostPresetSelection = JSON.parse(
-            inviteRow.host_media_selection_json || '{}'
-          ) as Partial<HostMediaSelection>;
-        } catch {
-          hostPresetSelection = { screenVideo: true };
-        }
-      }
-      const mediaSelection = isReverseInvite
-        ? sanitizeHostMediaSelection({
-            screenVideo: hostPresetSelection?.screenVideo ?? true,
-            microphoneAudio: hostPresetSelection?.microphoneAudio ?? false,
-            deviceAudio: hostPresetSelection?.deviceAudio ?? false,
-          })
-        : sanitizeHostMediaSelection(body.mediaSelection);
-
       const hostAccountId = isReverseInvite
         ? inviteRow.requester_account_id
         : inviteRow.target_account_id;
@@ -1571,7 +1863,74 @@ export class SignalingCoordinator implements DurableObject {
         ? inviteRow.target_display_name
         : inviteRow.requester_display_name;
 
-      const sessionId = crypto.randomUUID();
+      // Viewer must not already be in an active session
+      const guestExistingSession =
+        this.getActiveSessionForAccount(guestAccountId);
+      if (guestExistingSession) {
+        sql.exec(
+          `UPDATE invites SET status = 'cancelled', resolved_at = ? WHERE invite_id = ?`,
+          now,
+          inviteRow.invite_id
+        );
+        return errorResponse(
+          409,
+          'USER_ALREADY_IN_ACTIVE_SESSION',
+          'Viewer is already in another active session.'
+        );
+      }
+
+      // Host may either be idle OR already hosting a session with < MAX_SESSION_VIEWERS
+      const hostExistingSession = this.getActiveSessionForAccount(hostAccountId);
+      if (hostExistingSession) {
+        if (hostExistingSession.hostAccountId !== hostAccountId) {
+          return errorResponse(
+            409,
+            'USER_ALREADY_IN_ACTIVE_SESSION',
+            'Host is currently viewing another session and cannot host right now.'
+          );
+        }
+        const currentViewers = hostExistingSession.viewers ?? [];
+        if (currentViewers.length >= MAX_SESSION_VIEWERS) {
+          return errorResponse(
+            409,
+            'SESSION_VIEWER_LIMIT_REACHED',
+            `Session already has the maximum of ${MAX_SESSION_VIEWERS} viewers connected.`
+          );
+        }
+      }
+
+      // 4. Verify requester is still online
+      if (!this.isAccountOnline(inviteRow.requester_account_id)) {
+        sql.exec(
+          `UPDATE invites SET status = 'cancelled', resolved_at = ? WHERE invite_id = ?`,
+          now,
+          inviteRow.invite_id
+        );
+        return errorResponse(
+          409,
+          'TARGET_OFFLINE',
+          'The requester went offline before the invite was accepted.'
+        );
+      }
+
+      // 5. Media consent assignment
+      let hostPresetSelection: Partial<HostMediaSelection> | undefined;
+      if (isReverseInvite) {
+        try {
+          hostPresetSelection = JSON.parse(
+            inviteRow.host_media_selection_json || '{}'
+          ) as Partial<HostMediaSelection>;
+        } catch {
+          hostPresetSelection = { screenVideo: true };
+        }
+      }
+      const mediaSelection = isReverseInvite
+        ? sanitizeHostMediaSelection({
+            screenVideo: hostPresetSelection?.screenVideo ?? true,
+            microphoneAudio: hostPresetSelection?.microphoneAudio ?? false,
+            deviceAudio: hostPresetSelection?.deviceAudio ?? false,
+          })
+        : sanitizeHostMediaSelection(body.mediaSelection);
 
       sql.exec(
         `UPDATE invites SET status = 'accepted', resolved_at = ? WHERE invite_id = ?`,
@@ -1579,52 +1938,160 @@ export class SignalingCoordinator implements DurableObject {
         inviteRow.invite_id
       );
 
-      sql.exec(
-        `INSERT INTO active_sessions (
-          session_id,
-          invite_id,
-          host_account_id,
-          host_friend_code,
-          host_display_name,
-          guest_account_id,
-          guest_friend_code,
-          guest_display_name,
-          host_media_selection_json,
-          created_at,
-          last_host_heartbeat_at,
-          last_guest_heartbeat_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        sessionId,
-        inviteRow.invite_id,
-        hostAccountId,
-        hostFriendCode,
-        hostDisplayName,
-        guestAccountId,
-        guestFriendCode,
-        guestDisplayName,
-        JSON.stringify(mediaSelection),
-        now,
-        now,
-        now
-      );
+      let approvedSession: ApprovedSessionSummary;
+      let joinedViewer: SessionViewerSummary;
+      const isJoiningExistingHostSession = Boolean(hostExistingSession);
 
-      // 6. Cancel all other pending invites involving either User A or User B
-      const otherPending = sql
-        .exec<InviteRow>(
-          `SELECT * FROM invites
-           WHERE status = 'pending'
-             AND invite_id != ?
-             AND (
-               requester_account_id IN (?, ?)
-               OR target_account_id IN (?, ?)
-             )`,
+      if (hostExistingSession) {
+        const allocatedSlot = this.allocateViewerColorSlot(
+          hostExistingSession.sessionId
+        );
+        if (!allocatedSlot) {
+          return errorResponse(
+            409,
+            'SESSION_VIEWER_LIMIT_REACHED',
+            `Session already has the maximum of ${MAX_SESSION_VIEWERS} viewers connected.`
+          );
+        }
+
+        sql.exec(
+          `INSERT INTO active_session_viewers (
+            session_id,
+            viewer_account_id,
+            viewer_friend_code,
+            viewer_display_name,
+            color_slot,
+            joined_at,
+            last_heartbeat_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          hostExistingSession.sessionId,
+          guestAccountId,
+          guestFriendCode,
+          guestDisplayName,
+          allocatedSlot,
+          now,
+          now
+        );
+
+        const refreshed = sql
+          .exec<ActiveSessionRow>(
+            `SELECT * FROM active_sessions WHERE session_id = ? LIMIT 1`,
+            hostExistingSession.sessionId
+          )
+          .toArray();
+        approvedSession = this.hydrateSessionRow(refreshed[0]);
+        joinedViewer = {
+          accountId: guestAccountId,
+          friendCode: guestFriendCode,
+          displayName: guestDisplayName,
+          colorSlot: allocatedSlot,
+          joinedAt: now,
+        };
+      } else {
+        const sessionId = crypto.randomUUID();
+        sql.exec(
+          `INSERT INTO active_sessions (
+            session_id,
+            invite_id,
+            host_account_id,
+            host_friend_code,
+            host_display_name,
+            guest_account_id,
+            guest_friend_code,
+            guest_display_name,
+            host_media_selection_json,
+            created_at,
+            last_host_heartbeat_at,
+            last_guest_heartbeat_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          sessionId,
           inviteRow.invite_id,
-          inviteRow.target_account_id,
-          inviteRow.requester_account_id,
-          inviteRow.target_account_id,
-          inviteRow.requester_account_id
-        )
-        .toArray();
+          hostAccountId,
+          hostFriendCode,
+          hostDisplayName,
+          guestAccountId,
+          guestFriendCode,
+          guestDisplayName,
+          JSON.stringify(mediaSelection),
+          now,
+          now,
+          now
+        );
+        sql.exec(
+          `INSERT INTO active_session_viewers (
+            session_id,
+            viewer_account_id,
+            viewer_friend_code,
+            viewer_display_name,
+            color_slot,
+            joined_at,
+            last_heartbeat_at
+          ) VALUES (?, ?, ?, ?, 1, ?, ?)`,
+          sessionId,
+          guestAccountId,
+          guestFriendCode,
+          guestDisplayName,
+          now,
+          now
+        );
+        joinedViewer = {
+          accountId: guestAccountId,
+          friendCode: guestFriendCode,
+          displayName: guestDisplayName,
+          colorSlot: 1,
+          joinedAt: now,
+        };
+        approvedSession = {
+          sessionId,
+          inviteId: inviteRow.invite_id,
+          hostAccountId,
+          hostFriendCode,
+          hostDisplayName,
+          guestAccountId,
+          guestFriendCode,
+          guestDisplayName,
+          viewers: [joinedViewer],
+          maxViewers: MAX_SESSION_VIEWERS,
+          hostMediaSelection: mediaSelection,
+          createdAt: now,
+        };
+      }
+
+      // 6. Cancel other pending invites for the joining Viewer.
+      // Only cancel remaining pending invites for the Host if the viewer cap (4) is now reached.
+      const viewerCountAfterJoin = (approvedSession.viewers ?? []).length;
+      const cancelHostInvites = viewerCountAfterJoin >= MAX_SESSION_VIEWERS;
+      const otherPending = cancelHostInvites
+        ? sql
+            .exec<InviteRow>(
+              `SELECT * FROM invites
+               WHERE status = 'pending'
+                 AND invite_id != ?
+                 AND (
+                   requester_account_id IN (?, ?)
+                   OR target_account_id IN (?, ?)
+                 )`,
+              inviteRow.invite_id,
+              guestAccountId,
+              hostAccountId,
+              guestAccountId,
+              hostAccountId
+            )
+            .toArray()
+        : sql
+            .exec<InviteRow>(
+              `SELECT * FROM invites
+               WHERE status = 'pending'
+                 AND invite_id != ?
+                 AND (
+                   requester_account_id = ?
+                   OR target_account_id = ?
+                 )`,
+              inviteRow.invite_id,
+              guestAccountId,
+              guestAccountId
+            )
+            .toArray();
 
       for (const other of otherPending) {
         sql.exec(
@@ -1637,15 +2104,21 @@ export class SignalingCoordinator implements DurableObject {
           status: 'cancelled',
           resolved_at: now,
         });
+        const cancelReason =
+          cancelHostInvites &&
+          (other.target_account_id === hostAccountId ||
+            other.requester_account_id === hostAccountId)
+            ? 'session_viewer_limit_reached'
+            : 'participant_entered_active_session';
         this.sendEventToAccount(other.requester_account_id, {
           type: 'invite:updated',
           invite: cancelledSummary,
-          reason: 'participant_entered_active_session',
+          reason: cancelReason,
         });
         this.sendEventToAccount(other.target_account_id, {
           type: 'invite:updated',
           invite: cancelledSummary,
-          reason: 'participant_entered_active_session',
+          reason: cancelReason,
         });
       }
 
@@ -1655,32 +2128,40 @@ export class SignalingCoordinator implements DurableObject {
         resolved_at: now,
       });
 
-      const approvedSession: ApprovedSessionSummary = {
-        sessionId,
-        inviteId: inviteRow.invite_id,
-        hostAccountId,
-        hostFriendCode,
-        hostDisplayName,
-        guestAccountId,
-        guestFriendCode,
-        guestDisplayName,
-        hostMediaSelection: mediaSelection,
-        createdAt: now,
-      };
-
       this.sendEventToAccount(inviteRow.requester_account_id, {
         type: 'invite:updated',
         invite: acceptedInvite,
         reason: 'accepted_by_owner',
       });
-      this.sendEventToAccount(inviteRow.requester_account_id, {
-        type: 'session:approved',
-        session: approvedSession,
-      });
-      this.sendEventToAccount(inviteRow.target_account_id, {
-        type: 'session:approved',
-        session: approvedSession,
-      });
+
+      if (isJoiningExistingHostSession) {
+        // Send session:approved to the newly joined viewer
+        this.sendEventToAccount(guestAccountId, {
+          type: 'session:approved',
+          session: approvedSession,
+        });
+        // Broadcast session:viewer-joined to Host + all previously connected viewers
+        const joinedEvent: CoordinatorServerEvent = {
+          type: 'session:viewer-joined',
+          session: approvedSession,
+          viewer: joinedViewer,
+        };
+        this.sendEventToAccount(hostAccountId, joinedEvent);
+        for (const v of approvedSession.viewers ?? []) {
+          if (v.accountId !== guestAccountId) {
+            this.sendEventToAccount(v.accountId, joinedEvent);
+          }
+        }
+      } else {
+        this.sendEventToAccount(inviteRow.requester_account_id, {
+          type: 'session:approved',
+          session: approvedSession,
+        });
+        this.sendEventToAccount(inviteRow.target_account_id, {
+          type: 'session:approved',
+          session: approvedSession,
+        });
+      }
 
       return Response.json({
         invite: acceptedInvite,
@@ -1755,6 +2236,14 @@ export class SignalingCoordinator implements DurableObject {
         );
       } else {
         sql.exec(
+          `UPDATE active_session_viewers
+           SET last_heartbeat_at = ?
+           WHERE session_id = ? AND viewer_account_id = ?`,
+          nowIso,
+          gate.session.sessionId,
+          body.caller.accountId
+        );
+        sql.exec(
           `UPDATE active_sessions SET last_guest_heartbeat_at = ? WHERE session_id = ?`,
           nowIso,
           gate.session.sessionId
@@ -1810,10 +2299,7 @@ export class SignalingCoordinator implements DurableObject {
           .toArray();
         if (termRows.length > 0) {
           const term = termRows[0];
-          if (
-            term.host_account_id !== body.caller.accountId &&
-            term.guest_account_id !== body.caller.accountId
-          ) {
+          if (!this.isTerminatedSessionParticipant(term, body.caller.accountId)) {
             return errorResponse(
               403,
               'UNAUTHORIZED_SESSION_PARTICIPANT',
@@ -1836,14 +2322,13 @@ export class SignalingCoordinator implements DurableObject {
       }
 
       const active = activeRows[0];
-      if (
-        active.host_account_id !== body.caller.accountId &&
-        active.guest_account_id !== body.caller.accountId
-      ) {
+      const viewerRows = this.getSessionViewerRows(active.session_id);
+      const hydrated = mapSessionRow(active, viewerRows);
+      if (!this.isSessionParticipant(hydrated, body.caller.accountId)) {
         return errorResponse(
           403,
           'UNAUTHORIZED_SESSION_PARTICIPANT',
-          'Caller is not an approved participant of this 1:1 session.'
+          'Caller is not an approved participant of this session.'
         );
       }
 
@@ -1854,31 +2339,37 @@ export class SignalingCoordinator implements DurableObject {
         0,
         nowMs - Date.parse(active.last_host_heartbeat_at)
       );
-      const guestAgeMs = Math.max(
-        0,
-        nowMs - Date.parse(active.last_guest_heartbeat_at)
-      );
+      const viewerAges = viewerRows.map((v) => ({
+        row: v,
+        ageMs: Math.max(0, nowMs - Date.parse(v.last_heartbeat_at)),
+      }));
+      const guestAgeMs =
+        viewerAges.length > 0
+          ? Math.max(...viewerAges.map((v) => v.ageMs))
+          : Math.max(0, nowMs - Date.parse(active.last_guest_heartbeat_at));
       const sessionDurationMs = Math.max(
         0,
         nowMs - Date.parse(active.created_at)
       );
 
       const hostExpired = hostAgeMs > timeoutMs;
-      const guestExpired = guestAgeMs > timeoutMs;
+      const expiredViewers = viewerAges.filter((v) => v.ageMs > timeoutMs);
+      const guestExpired =
+        viewerAges.length > 0
+          ? expiredViewers.length > 0
+          : guestAgeMs > timeoutMs;
 
-      if (hostExpired || guestExpired) {
-        const subReason =
-          hostExpired && guestExpired
-            ? 'liveness_timeout_both_peers'
-            : hostExpired
-            ? 'liveness_timeout_host_a'
-            : 'liveness_timeout_guest_b';
+      if (hostExpired) {
+        const subReason = guestExpired
+          ? 'liveness_timeout_both_peers'
+          : 'liveness_timeout_host_a';
         const teardown = this.teardownSessionIdempotent({
           sessionId: active.session_id,
           callerAccountId: body.caller.accountId,
           reason: 'connection_lost',
           subReason,
           detectionTimeMs: Math.max(hostAgeMs, guestAgeMs),
+          forceFullTeardown: true,
         });
         if (!teardown.ok) {
           return errorResponse(teardown.status, teardown.code, teardown.message);
@@ -1892,6 +2383,66 @@ export class SignalingCoordinator implements DurableObject {
           livenessTimeoutMs: timeoutMs,
           sessionDurationMs,
           receipt: teardown.receipt,
+        });
+      }
+
+      if (guestExpired) {
+        // If 1:1 (or all viewers expired), tear down the whole session;
+        // otherwise remove only the timed-out viewer(s) so others stay connected.
+        if (
+          viewerRows.length <= 1 ||
+          expiredViewers.length >= viewerRows.length
+        ) {
+          const teardown = this.teardownSessionIdempotent({
+            sessionId: active.session_id,
+            callerAccountId: body.caller.accountId,
+            reason: 'connection_lost',
+            subReason: 'liveness_timeout_guest_b',
+            detectionTimeMs: Math.max(hostAgeMs, guestAgeMs),
+            forceFullTeardown: true,
+          });
+          if (!teardown.ok) {
+            return errorResponse(
+              teardown.status,
+              teardown.code,
+              teardown.message
+            );
+          }
+          return Response.json({
+            alive: false,
+            alreadyEnded: teardown.alreadyEnded,
+            sessionId: active.session_id,
+            hostHeartbeatAgeMs: hostAgeMs,
+            guestHeartbeatAgeMs: guestAgeMs,
+            livenessTimeoutMs: timeoutMs,
+            sessionDurationMs,
+            receipt: teardown.receipt,
+          });
+        }
+
+        let lastReceipt: SessionTeardownReceipt | undefined;
+        for (const exp of expiredViewers) {
+          const res = this.removeViewerFromMultiSession({
+            active,
+            viewerAccountId: exp.row.viewer_account_id,
+            reason: 'connection_lost',
+            subReason: 'liveness_timeout_viewer',
+            detectionTimeMs: exp.ageMs,
+          });
+          lastReceipt = res.receipt;
+        }
+        const callerWasRemoved = expiredViewers.some(
+          (e) => e.row.viewer_account_id === body.caller.accountId
+        );
+        return Response.json({
+          alive: !callerWasRemoved,
+          alreadyEnded: false,
+          sessionId: active.session_id,
+          hostHeartbeatAgeMs: hostAgeMs,
+          guestHeartbeatAgeMs: guestAgeMs,
+          livenessTimeoutMs: timeoutMs,
+          sessionDurationMs,
+          ...(lastReceipt ? { receipt: lastReceipt } : {}),
         });
       }
 
@@ -1919,6 +2470,7 @@ export class SignalingCoordinator implements DurableObject {
         sessionId?: string;
         friendCode?: string;
         signalType?: string;
+        targetAccountId?: string;
         payload?: WebRtcSignalPayload;
       };
 
@@ -1947,15 +2499,21 @@ export class SignalingCoordinator implements DurableObject {
           );
         }
 
-        const envelope = this.recordAndDeliverSignal(
+        const delivered = this.recordAndDeliverSignal(
           gate.session,
           body.caller.accountId,
-          body.payload
+          body.payload,
+          body.targetAccountId
         );
+        if ('error' in delivered) {
+          const status =
+            delivered.error === 'UNAUTHORIZED_SESSION_PARTICIPANT' ? 403 : 400;
+          return errorResponse(status, delivered.error, delivered.message);
+        }
         return Response.json({
           admitted: true,
           session: gate.session,
-          envelope,
+          envelope: delivered,
         });
       }
 

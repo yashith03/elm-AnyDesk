@@ -12,10 +12,10 @@ const desktopDir = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(desktopDir, '../..');
 const releaseDir = path.resolve(desktopDir, 'release');
 const unpackedDir = path.resolve(releaseDir, 'win-unpacked');
-const VERSION = '1.0.1';
+const VERSION = '2.0.0';
 const APP_ID = 'com.elm.anydesk';
-const APP_NAME = 'Elm-AnyDesk';
-const INSTALLER_NAME = `Elm-AnyDesk-Setup-${VERSION}-x64.exe`;
+const APP_NAME = 'Elm-Anydesk v2.0';
+const INSTALLER_NAME = 'Elm-Anydesk v2.0.exe';
 const installerExePath = path.resolve(releaseDir, INSTALLER_NAME);
 
 function copyDirRecursive(src, dest, filterFn = () => true) {

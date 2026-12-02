@@ -299,8 +299,10 @@ async function launchElectronClient(params: {
   apiBaseUrl: string;
   userDataDir: string;
   logPath: string;
-  side: 'left' | 'right';
+  side: 'left' | 'right' | 'left-third' | 'center-third' | 'right-third';
   enableCdp: boolean;
+  mirrorToTerminal?: boolean;
+  debugLogs?: boolean;
   startTimeMs: number;
 }): Promise<LaunchedClient> {
   const electronBin = resolveElectronBinary();
@@ -316,7 +318,25 @@ async function launchElectronClient(params: {
     const relSec = ((Date.now() - params.startTimeMs) / 1000).toFixed(2);
     const lines = String(chunk).split(/\r?\n/).filter((l) => l.trim().length > 0);
     for (const line of lines) {
-      logStream.write(`[+${relSec}s] [${params.label}] [${source}] ${sanitizeLogLine(line)}\n`);
+      const sanitized = sanitizeLogLine(line);
+      const formatted = `[+${relSec}s] [${params.label}] [${source}] ${sanitized}`;
+      logStream.write(`${formatted}\n`);
+      if (params.mirrorToTerminal) {
+        const isHighSignal =
+          source === 'launcher' ||
+          sanitized.includes('[renderer:') ||
+          sanitized.includes('[ELM-') ||
+          sanitized.includes('Error') ||
+          sanitized.includes('WARN');
+        const isNoisyChromium =
+          sanitized.includes('DevTools listening on') ||
+          sanitized.includes('viz_main_impl') ||
+          sanitized.includes('gpu_init') ||
+          sanitized.includes('Passthrough is not supported');
+        if (isHighSignal && !isNoisyChromium) {
+          process.stdout.write(`${formatted}\n`);
+        }
+      }
     }
   };
   writeSanitizedLog('launcher', `Starting ${params.label} (side=${params.side}, backend=${params.apiBaseUrl})`);
@@ -329,6 +349,7 @@ async function launchElectronClient(params: {
       ELM_USER_DATA_DIR: params.userDataDir,
       ELM_WINDOW_SIDE: params.side,
       ELM_WINDOW_TITLE_SUFFIX: `[${params.label}]`,
+      ...(params.debugLogs ? { ELM_DEBUG_LOGS: '1' } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -375,60 +396,134 @@ async function stopClientProcess(client: LaunchedClient): Promise<void> {
 }
 
 const isInteractive = process.argv.includes('--interactive');
+const requestedClientsArg = process.argv.find((a) => a.startsWith('--clients='));
+const requestedClientCount = requestedClientsArg
+  ? Math.max(2, Math.min(5, Number(requestedClientsArg.split('=')[1]) || 2))
+  : 2;
 const startTimeMs = Date.now();
 const runId = `${startTimeMs}-${Math.random().toString(36).slice(2, 8)}`;
 const tempRoot = path.join(os.tmpdir(), `elm-two-clients-e2e-${runId}`);
 const userDataA = path.join(tempRoot, 'client-a');
 const userDataB = path.join(tempRoot, 'client-b');
+const userDataC = path.join(tempRoot, 'client-c');
 const logDir = path.join(os.tmpdir(), 'elm-two-clients-logs', runId);
 const logPathA = path.join(logDir, 'client-a.log');
 const logPathB = path.join(logDir, 'client-b.log');
+const logPathC = path.join(logDir, 'client-c.log');
 fs.mkdirSync(userDataA, { recursive: true });
 fs.mkdirSync(userDataB, { recursive: true });
+if (requestedClientCount >= 3) {
+  fs.mkdirSync(userDataC, { recursive: true });
+}
 fs.mkdirSync(logDir, { recursive: true });
 
 // Ensure built dist exists before launching Electron
 const mainDistPath = path.join(desktopDir, 'dist/main/index.cjs');
 if (!fs.existsSync(mainDistPath)) {
   throw new Error(
-    `Desktop build missing (${mainDistPath}). Run "npm run build" before running the two-client simulation.`
+    `Desktop build missing (${mainDistPath}). Run "npm run build" before running the multi-client simulation.`
   );
 }
 
-const backend = await startLocalTwoClientBackend();
+const backend = await startLocalTwoClientBackend({
+  onLog: isInteractive
+    ? (line) => {
+        const relSec = ((Date.now() - startTimeMs) / 1000).toFixed(2);
+        process.stdout.write(`[+${relSec}s] [Backend] ${sanitizeLogLine(line)}\n`);
+      }
+    : undefined,
+});
 await validateLocalBackendUrl(backend.baseUrl);
 const launched: LaunchedClient[] = [];
 
 if (isInteractive) {
   console.log('===============================================================');
-  console.log('Elm-AnyDesk Interactive Two-Client Simulation');
+  console.log(
+    `Elm-AnyDesk Interactive ${requestedClientCount}-Client Simulation`
+  );
   console.log(`Isolated Backend: ${backend.baseUrl}`);
   console.log(`Client A Profile: ${userDataA}`);
   console.log(`Client B Profile: ${userDataB}`);
+  if (requestedClientCount >= 3) {
+    console.log(`Client C Profile: ${userDataC}`);
+  }
   console.log(`Client A Log:     ${logPathA}`);
   console.log(`Client B Log:     ${logPathB}`);
-  console.log('Close both windows or press Ctrl+C to stop and clean up temp profiles.');
+  if (requestedClientCount >= 3) {
+    console.log(`Client C Log:     ${logPathC}`);
+  }
+  console.log('Close all windows or press Ctrl+C to stop and clean up temp profiles.');
   console.log('===============================================================');
 
-  const clientA = await launchElectronClient({
-    label: 'Client A',
-    apiBaseUrl: backend.baseUrl,
-    userDataDir: userDataA,
-    logPath: logPathA,
-    side: 'left',
-    enableCdp: false,
-    startTimeMs,
-  });
-  const clientB = await launchElectronClient({
-    label: 'Client B',
-    apiBaseUrl: backend.baseUrl,
-    userDataDir: userDataB,
-    logPath: logPathB,
-    side: 'right',
-    enableCdp: false,
-    startTimeMs,
-  });
-  launched.push(clientA, clientB);
+  const clientSpecs: Array<{
+    label: string;
+    userDataDir: string;
+    logPath: string;
+    side: 'left' | 'right' | 'left-third' | 'center-third' | 'right-third';
+  }> =
+    requestedClientCount === 3
+      ? [
+          {
+            label: 'Client A (Host)',
+            userDataDir: userDataA,
+            logPath: logPathA,
+            side: 'left-third',
+          },
+          {
+            label: 'Client B (Viewer 1)',
+            userDataDir: userDataB,
+            logPath: logPathB,
+            side: 'center-third',
+          },
+          {
+            label: 'Client C (Viewer 2)',
+            userDataDir: userDataC,
+            logPath: logPathC,
+            side: 'right-third',
+          },
+        ]
+      : [
+          {
+            label: 'Client A',
+            userDataDir: userDataA,
+            logPath: logPathA,
+            side: 'left',
+          },
+          {
+            label: 'Client B',
+            userDataDir: userDataB,
+            logPath: logPathB,
+            side: 'right',
+          },
+        ];
+
+  for (let i = 3; i < requestedClientCount; i += 1) {
+    const letter = String.fromCharCode(65 + i);
+    const extraDir = path.join(tempRoot, `client-${letter.toLowerCase()}`);
+    const extraLog = path.join(logDir, `client-${letter.toLowerCase()}.log`);
+    fs.mkdirSync(extraDir, { recursive: true });
+    clientSpecs.push({
+      label: `Client ${letter} (Viewer ${i})`,
+      userDataDir: extraDir,
+      logPath: extraLog,
+      side: i % 2 === 0 ? 'left-third' : 'right-third',
+    });
+  }
+
+  for (const spec of clientSpecs) {
+    const client = await launchElectronClient({
+      label: spec.label,
+      apiBaseUrl: backend.baseUrl,
+      userDataDir: spec.userDataDir,
+      logPath: spec.logPath,
+      side: spec.side,
+      enableCdp: false,
+      mirrorToTerminal: true,
+      debugLogs: true,
+      startTimeMs,
+    });
+    launched.push(client);
+  }
 
   const cleanupInteractive = async () => {
     for (const c of launched) await stopClientProcess(c);
@@ -439,10 +534,11 @@ if (isInteractive) {
   process.on('SIGINT', () => void cleanupInteractive());
   process.on('SIGTERM', () => void cleanupInteractive());
 
-  await Promise.all([
-    new Promise<void>((r) => clientA.proc.once('exit', () => r())),
-    new Promise<void>((r) => clientB.proc.once('exit', () => r())),
-  ]);
+  await Promise.all(
+    launched.map(
+      (c) => new Promise<void>((r) => c.proc.once('exit', () => r()))
+    )
+  );
   await cleanupInteractive();
 }
 

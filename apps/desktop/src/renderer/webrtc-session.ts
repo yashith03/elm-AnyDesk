@@ -1,5 +1,7 @@
 import {
   DEFAULT_LIVENESS_CONFIG,
+  getParticipantColorSlot,
+  getSessionViewers,
   PILOT_NETWORK_POLICY,
   STUN_ICE_SERVERS,
   STREAM_ID_BY_SOURCE,
@@ -14,6 +16,7 @@ import {
   type MediaSourceStatusKind,
   type SessionTeardownReceipt,
   type SessionTerminationReason,
+  type SessionViewerSummary,
   type WebRtcSignalPayload,
   type WebRtcTrackDescriptor,
 } from '@elm/protocol';
@@ -88,6 +91,9 @@ export interface WebRtcSessionSnapshot {
   readonly remoteViewerMicActive: boolean;
   readonly hostViewerMicMutedLocally: boolean;
   readonly hostViewerMicRequestSent: boolean;
+  readonly peerMicAccessGranted: boolean;
+  readonly activeSpeakingViewerIds: readonly string[];
+  readonly viewers: readonly SessionViewerSummary[];
   readonly hostReceivedViewerMicStream: MediaStream | null;
   readonly hostMediaState: HostMediaRuntimeState;
   readonly guestReceivedTracks: readonly GuestReceivedTrackInfo[];
@@ -111,6 +117,7 @@ export interface WebRtcSessionSnapshot {
 export interface WebRtcControllerOptions {
   readonly mode?: 'loopback' | 'remote';
   readonly localRole?: 'host' | 'guest';
+  readonly localAccountId?: string;
   readonly heartbeatIntervalMs?: number;
   readonly livenessTimeoutMs?: number;
   readonly enableBackgroundLivenessTimer?: boolean;
@@ -131,6 +138,23 @@ interface ActiveHostSenderEntry {
   readonly stream: MediaStream;
   readonly sender: RTCRtpSender;
   readonly cleanup?: () => void;
+}
+
+interface ExtraViewerLink {
+  viewer: SessionViewerSummary;
+  pc: RTCPeerConnection;
+  dc: RTCDataChannel | null;
+  senders: Map<MediaSourceKind, RTCRtpSender>;
+  pendingIceCandidates: RTCIceCandidateInit[];
+  negotiationQueue: Promise<void>;
+  mixMinusDest: MediaStreamAudioDestinationNode | null;
+  peerGroupAudioSender: RTCRtpSender | null;
+  incomingMicStream: MediaStream | null;
+  lastHeartbeatPerfMs: number;
+  livenessArmed: boolean;
+  preOpenIceRestartAttempted: boolean;
+  iceRestartInProgress: boolean;
+  closed: boolean;
 }
 
 function createInitialHostMediaState(
@@ -173,11 +197,12 @@ function createInitialHostMediaState(
  * - Never attaches an unchecked track and never enables video to capture audio.
  */
 export class ApprovedWebRtcSessionController {
-  public readonly session: ApprovedSessionSummary;
+  public session: ApprovedSessionSummary;
   private readonly onChange: (snapshot: WebRtcSessionSnapshot) => void;
 
   private readonly mode: 'loopback' | 'remote';
   private readonly localRole: 'host' | 'guest';
+  private readonly localAccountId: string;
   private readonly pcHost: RTCPeerConnection | null;
   private readonly pcGuest: RTCPeerConnection | null;
   private hostDataChannel: RTCDataChannel | null = null;
@@ -215,7 +240,18 @@ export class ApprovedWebRtcSessionController {
   private remoteViewerMicActive = false;
   private hostViewerMicMutedLocally = false;
   private hostViewerMicRequestSent = false;
+  private peerMicAccessGranted = false;
+  private readonly activeSpeakingViewerIds = new Set<string>();
   private hostReceivedViewerMicStream: MediaStream | null = null;
+  private primaryViewerAccountId: string | null = null;
+  private readonly extraViewerLinks = new Map<string, ExtraViewerLink>();
+  private viewerMicMixerCtx: AudioContext | null = null;
+  private hostMixGainNode: GainNode | null = null;
+  private readonly viewerMicSources = new Map<
+    string,
+    { stream: MediaStream; source: MediaStreamAudioSourceNode }
+  >();
+  private primaryMixMinusDest: MediaStreamAudioDestinationNode | null = null;
   private hostMediaState: Record<MediaSourceKind, MediaSourceStatusDescriptor>;
   private readonly hostSenders = new Map<MediaSourceKind, ActiveHostSenderEntry>();
   private readonly stoppingByHost = new Set<MediaSourceKind>();
@@ -340,10 +376,7 @@ export class ApprovedWebRtcSessionController {
 
   public markMessagesSeen(messageIds: readonly string[]): void {
     if (this.closed || messageIds.length === 0) return;
-    const localAccountId =
-      this.localRole === 'guest'
-        ? this.session.guestAccountId
-        : this.session.hostAccountId;
+    const localAccountId = this.localAccountId;
     const validIds: string[] = [];
     for (const id of messageIds) {
       if (!id || this.sentSeenAckIds.has(id)) continue;
@@ -398,9 +431,13 @@ export class ApprovedWebRtcSessionController {
     if (!validation.ok) {
       return validation;
     }
-    const channel =
-      params.sender === 'host' ? this.hostDataChannel : this.guestDataChannel;
-    if (!channel || channel.readyState !== 'open') {
+    const openHostChannels =
+      params.sender === 'host'
+        ? this.getAllOpenHostDataChannels()
+        : this.guestDataChannel && this.guestDataChannel.readyState === 'open'
+        ? [this.guestDataChannel]
+        : [];
+    if (openHostChannels.length === 0) {
       return { ok: false, error: 'Peer chat channel is not open.' };
     }
     const messageId = crypto.randomUUID();
@@ -409,6 +446,10 @@ export class ApprovedWebRtcSessionController {
     const resolvedSenderName = this.resolveOutgoingSenderName(
       params.senderDisplayName,
       params.sender
+    );
+    const senderColorSlot = getParticipantColorSlot(
+      this.session,
+      params.senderAccountId
     );
     try {
       const frames = chunkChatImagePayload({
@@ -421,8 +462,10 @@ export class ApprovedWebRtcSessionController {
         mimeType: params.mimeType.trim().toLowerCase(),
         dataUrl: params.dataUrl,
       });
-      for (const frame of frames) {
-        channel.send(JSON.stringify(frame));
+      for (const ch of openHostChannels) {
+        for (const frame of frames) {
+          ch.send(JSON.stringify(frame));
+        }
       }
     } catch (err) {
       return {
@@ -435,6 +478,7 @@ export class ApprovedWebRtcSessionController {
       sessionId: this.session.sessionId,
       senderAccountId: params.senderAccountId,
       senderDisplayName: resolvedSenderName,
+      senderColorSlot,
       text: trimmedText,
       sentAt,
     };
@@ -522,6 +566,12 @@ export class ApprovedWebRtcSessionController {
 
     this.mode = options?.mode ?? 'loopback';
     this.localRole = options?.localRole ?? 'host';
+    this.localAccountId =
+      options?.localAccountId ||
+      (this.localRole === 'host'
+        ? session.hostAccountId
+        : session.guestAccountId);
+    this.primaryViewerAccountId = session.guestAccountId || null;
     this.pcHost =
       this.mode === 'loopback' || this.localRole === 'host'
         ? new RTCPeerConnection(rtcConfig)
@@ -530,6 +580,10 @@ export class ApprovedWebRtcSessionController {
       this.mode === 'loopback' || this.localRole === 'guest'
         ? new RTCPeerConnection(rtcConfig)
         : null;
+
+    console.log(
+      `[ELM-WEBRTC] init session=${session.sessionId} mode=${this.mode} role=${this.localRole} localAccountId=${this.localAccountId} primaryViewer=${this.primaryViewerAccountId ?? 'none'} viewers=${getSessionViewers(session).length}`
+    );
 
     this.setupPeerConnectionListeners();
   }
@@ -567,6 +621,18 @@ export class ApprovedWebRtcSessionController {
         hostIce === 'failed' ||
         guestIce === 'failed'
       ) {
+        console.warn(
+          `[ELM-WEBRTC] transport-failed role=${this.localRole} ICE=${hostIce}/${guestIce} PC=${hostConn}/${guestConn} extraViewers=${this.extraViewerLinks.size}`
+        );
+        // In multi-viewer mode on Host, primary viewer transport failure must NOT kill remaining viewers.
+        if (
+          this.mode === 'remote' &&
+          this.localRole === 'host' &&
+          this.extraViewerLinks.size > 0
+        ) {
+          this.detachPrimaryViewerOnly('primary_viewer_transport_failed');
+          return;
+        }
         const activeDc =
           this.mode === 'remote' && this.localRole === 'guest'
             ? this.guestDataChannel
@@ -613,26 +679,38 @@ export class ApprovedWebRtcSessionController {
         if (this.closed) return;
         if (event.track.kind !== 'audio') return;
         const stream = event.streams[0] ?? new MediaStream([event.track]);
+        const primaryId = this.primaryViewerAccountId ?? this.session.guestAccountId;
         this.hostReceivedViewerMicStream = stream;
         this.remoteViewerMicActive = true;
+        if (primaryId) {
+          this.registerIncomingViewerMicStream(primaryId, stream);
+        }
         event.track.onended = () => {
           if (this.hostReceivedViewerMicStream === stream) {
             this.hostReceivedViewerMicStream = null;
           }
-          this.remoteViewerMicActive = false;
+          if (primaryId) {
+            this.unregisterIncomingViewerMicStream(primaryId);
+          }
+          this.remoteViewerMicActive = this.activeSpeakingViewerIds.size > 0;
           this.emitChange();
         };
         this.emitChange();
       };
-      // Host A ICE candidates -> Coordinator -> Guest B
+      // Host A ICE candidates -> Coordinator -> Primary Viewer
       this.pcHost.onicecandidate = (event) => {
         if (this.closed || !event.candidate) return;
-        void this.sendSignalFrom(this.session.hostAccountId, {
-          type: 'ice-candidate',
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid,
-          sdpMLineIndex: event.candidate.sdpMLineIndex,
-        });
+        const targetId = this.primaryViewerAccountId ?? undefined;
+        void this.sendSignalFrom(
+          this.session.hostAccountId,
+          {
+            type: 'ice-candidate',
+            candidate: event.candidate.candidate,
+            sdpMid: event.candidate.sdpMid,
+            sdpMLineIndex: event.candidate.sdpMLineIndex,
+          },
+          targetId
+        );
       };
     }
 
@@ -642,7 +720,7 @@ export class ApprovedWebRtcSessionController {
       // Guest B ICE candidates -> Coordinator -> Host A
       this.pcGuest.onicecandidate = (event) => {
         if (this.closed || !event.candidate) return;
-        void this.sendSignalFrom(this.session.guestAccountId, {
+        void this.sendSignalFrom(this.localAccountId, {
           type: 'ice-candidate',
           candidate: event.candidate.candidate,
           sdpMid: event.candidate.sdpMid,
@@ -653,6 +731,9 @@ export class ApprovedWebRtcSessionController {
       // Guest B receives media tracks from Host A (A -> B only)
       this.pcGuest.ontrack = (event) => {
         if (this.closed) return;
+        console.log(
+          `[ELM-WEBRTC] guest.ontrack localAccountId=${this.localAccountId} kind=${event.track.kind} id=${event.track.id} readyState=${event.track.readyState} streams=${event.streams.length}`
+        );
         if (event.track.kind === 'video') {
           this.totalVideoTracksEverDeliveredToGuest += 1;
         }
@@ -672,6 +753,9 @@ export class ApprovedWebRtcSessionController {
       this.pcGuest.ondatachannel = (event) => {
         if (this.closed) return;
         const channel = event.channel;
+        console.log(
+          `[ELM-WEBRTC] guest.ondatachannel localAccountId=${this.localAccountId} label=${channel.label} state=${channel.readyState}`
+        );
         this.guestDataChannel = channel;
         this.attachDataChannelHandlers(channel, 'guest');
       };
@@ -752,19 +836,70 @@ export class ApprovedWebRtcSessionController {
             | 'peer-contact-card'
             | 'peer-mic-request'
             | 'peer-mic-response'
+            | 'peer-mic-grant'
             | 'viewer-mic-state'
+            | 'chat-history-replay'
             | 'chat-delivered'
             | 'chat-seen';
           __elmImageChunk?: true;
           sender?: 'host' | 'guest';
           accepted?: boolean;
+          granted?: boolean;
           active?: boolean;
           reason?: SessionTerminationReason;
           subReason?: string;
           messageId?: string;
           messageIds?: string[];
+          messages?: EphemeralChatMessage[];
           sessionId?: string;
         };
+
+        if (parsed && parsed.__elmControl === 'peer-mic-grant') {
+          if (side === 'guest' && parsed.sender === 'host') {
+            const granted = Boolean(parsed.granted);
+            this.peerMicAccessGranted = granted;
+            if (!granted) {
+              this.viewerMicRequestPending = false;
+              if (this.viewerMicActive) {
+                void this.stopViewerMicrophone();
+              }
+              this.lastStatusBanner = 'Host revoked microphone access for all viewers.';
+            } else {
+              if (!this.viewerMicActive) {
+                this.viewerMicRequestPending = true;
+              }
+              this.lastStatusBanner = 'Host granted microphone access to all viewers.';
+            }
+            this.emitChange();
+          }
+          return;
+        }
+
+        if (parsed && parsed.__elmControl === 'chat-history-replay') {
+          if (
+            side === 'guest' &&
+            parsed.sender === 'host' &&
+            parsed.sessionId === this.session.sessionId &&
+            Array.isArray(parsed.messages)
+          ) {
+            let added = false;
+            for (const replayed of parsed.messages) {
+              if (
+                replayed &&
+                replayed.messageId &&
+                replayed.sessionId === this.session.sessionId &&
+                !this.messages.some((m) => m.messageId === replayed.messageId)
+              ) {
+                this.messages.push(replayed);
+                added = true;
+              }
+            }
+            if (added) {
+              this.emitChange();
+            }
+          }
+          return;
+        }
 
         if (parsed && parsed.__elmControl === 'peer-mic-request') {
           if (side === 'guest' && parsed.sender === 'host') {
@@ -826,10 +961,7 @@ export class ApprovedWebRtcSessionController {
                 ApprovedWebRtcSessionController.isGenericDisplayName(
                   m.senderDisplayName
                 ) &&
-                m.senderAccountId !==
-                  (this.localRole === 'guest'
-                    ? this.session.guestAccountId
-                    : this.session.hostAccountId)
+                m.senderAccountId !== this.localAccountId
               ) {
                 this.messages[i] = { ...m, senderDisplayName: contactName };
                 updatedAny = true;
@@ -894,6 +1026,19 @@ export class ApprovedWebRtcSessionController {
         }
 
         if (parsed.__elmControl === 'teardown-notice') {
+          if (
+            this.mode === 'remote' &&
+            side === 'host' &&
+            this.extraViewerLinks.size > 0
+          ) {
+            console.log(
+              `[ELM-WEBRTC] primary viewer sent teardown-notice while ${this.extraViewerLinks.size} extra viewer(s) active; detaching primary only`
+            );
+            this.detachPrimaryViewerOnly(
+              parsed.subReason ?? 'primary_viewer_teardown_notice'
+            );
+            return;
+          }
           void this.executeIdempotentTeardown(
             parsed.reason ?? 'user_top_bar_disconnect',
             {
@@ -909,8 +1054,12 @@ export class ApprovedWebRtcSessionController {
             this.session.sessionId
           );
           if (completed) {
+            const colorSlot =
+              completed.message.senderColorSlot ??
+              getParticipantColorSlot(this.session, completed.message.senderAccountId);
             const resolvedMsg: EphemeralChatMessage = {
               ...completed.message,
+              senderColorSlot: colorSlot,
               senderDisplayName: this.resolveIncomingSenderName(
                 completed.message.senderDisplayName
               ),
@@ -919,6 +1068,16 @@ export class ApprovedWebRtcSessionController {
               this.messages.push(resolvedMsg);
             }
             this.imageAttachments[resolvedMsg.messageId] = completed.dataUrl;
+            if (side === 'host' && this.extraViewerLinks.size > 0) {
+              const mimeType =
+                /^data:([^;]+);base64,/.exec(completed.dataUrl)?.[1] ?? 'image/png';
+              this.relayChatImageToOtherViewers(
+                resolvedMsg,
+                completed.dataUrl,
+                mimeType,
+                resolvedMsg.senderAccountId
+              );
+            }
             this.sendControlFrame(side, {
               __elmControl: 'chat-delivered',
               sender: side,
@@ -937,13 +1096,23 @@ export class ApprovedWebRtcSessionController {
           !this.messages.some((m) => m.messageId === parsed.messageId)
         ) {
           const rawMsg = parsed as EphemeralChatMessage;
+          const colorSlot =
+            rawMsg.senderColorSlot ??
+            getParticipantColorSlot(this.session, rawMsg.senderAccountId);
           const resolvedMsg: EphemeralChatMessage = {
             ...rawMsg,
+            senderColorSlot: colorSlot,
             senderDisplayName: this.resolveIncomingSenderName(
               rawMsg.senderDisplayName
             ),
           };
           this.messages.push(resolvedMsg);
+          if (side === 'host' && this.extraViewerLinks.size > 0) {
+            this.relayChatMessageToOtherViewers(
+              resolvedMsg,
+              resolvedMsg.senderAccountId
+            );
+          }
           this.sendControlFrame(side, {
             __elmControl: 'chat-delivered',
             sender: side,
@@ -1069,17 +1238,25 @@ export class ApprovedWebRtcSessionController {
 
     if (shouldSendHost) {
       this.lastHostHeartbeatPerfMs = nowPerf;
+      const hbFrame = JSON.stringify({
+        __elmControl: 'liveness-heartbeat',
+        sender: 'host',
+        sessionId: this.session.sessionId,
+      });
       if (this.hostDataChannel?.readyState === 'open') {
         try {
-          this.hostDataChannel.send(
-            JSON.stringify({
-              __elmControl: 'liveness-heartbeat',
-              sender: 'host',
-              sessionId: this.session.sessionId,
-            })
-          );
+          this.hostDataChannel.send(hbFrame);
         } catch {
           // Ignore send failure; liveness check below will catch it
+        }
+      }
+      for (const link of this.extraViewerLinks.values()) {
+        if (!link.closed && link.dc?.readyState === 'open') {
+          try {
+            link.dc.send(hbFrame);
+          } catch {
+            // Ignore send failure; per-viewer liveness check handles it
+          }
         }
       }
       void window.elmDesktop
@@ -1113,10 +1290,12 @@ export class ApprovedWebRtcSessionController {
           // Ignore send failure
         }
       }
+      const guestCallerId =
+        this.mode === 'remote' ? this.localAccountId : this.session.guestAccountId;
       void window.elmDesktop
         .recordSessionHeartbeat({
           sessionId: this.session.sessionId,
-          callerAccountId: this.session.guestAccountId,
+          callerAccountId: guestCallerId,
           timestampMs: nowEpoch,
         })
         .then((hbRes) => {
@@ -1129,6 +1308,21 @@ export class ApprovedWebRtcSessionController {
         });
     }
 
+    // 1b. Host: independently check liveness of each extra viewer (never tears down other viewers)
+    if (this.mode === 'remote' && this.localRole === 'host') {
+      for (const [viewerId, link] of Array.from(this.extraViewerLinks.entries())) {
+        if (link.closed || !link.livenessArmed) continue;
+        const extraSilenceMs = Math.max(0, nowPerf - link.lastHeartbeatPerfMs);
+        if (extraSilenceMs > this.livenessTimeoutMs) {
+          console.warn(
+            `[ELM-WEBRTC] extra-viewer liveness timeout viewer=${viewerId} silenceMs=${Math.round(extraSilenceMs)} -> removing viewer only`
+          );
+          this.removeExtraViewerLink(viewerId);
+          this.emitChange();
+        }
+      }
+    }
+
     // 2. Check peer-to-peer liveness silence against threshold
     // In remote mode, wait until DataChannel has opened once so initial ICE/DTLS setup never prematurely disconnects.
     if (this.mode === 'remote' && !this.remoteLivenessArmed) {
@@ -1139,17 +1333,34 @@ export class ApprovedWebRtcSessionController {
     const hostExpired =
       (this.mode === 'loopback' || this.localRole === 'guest') &&
       hostSilenceMs > this.livenessTimeoutMs;
+    const primaryViewerActiveOnHost =
+      this.mode === 'loopback' || this.primaryViewerAccountId !== null;
     const guestExpired =
       (this.mode === 'loopback' || this.localRole === 'host') &&
+      primaryViewerActiveOnHost &&
       guestSilenceMs > this.livenessTimeoutMs;
 
-    if (hostExpired || guestExpired) {
+    if (
+      this.mode === 'remote' &&
+      this.localRole === 'host' &&
+      guestExpired &&
+      !hostExpired &&
+      this.extraViewerLinks.size > 0
+    ) {
+      console.warn(
+        `[ELM-WEBRTC] primary-viewer liveness timeout silenceMs=${Math.round(guestSilenceMs)} while ${this.extraViewerLinks.size} extra viewer(s) active -> detaching primary only`
+      );
+      this.detachPrimaryViewerOnly('liveness_timeout_primary_viewer');
+    } else if (hostExpired || guestExpired) {
       const defaultSub =
         hostExpired && guestExpired
           ? 'liveness_timeout_both_peers'
           : hostExpired
           ? 'liveness_timeout_host_a'
           : 'liveness_timeout_guest_b';
+      console.warn(
+        `[ELM-WEBRTC] liveness-teardown role=${this.localRole} subReason=${defaultSub} hostSilenceMs=${Math.round(hostSilenceMs)} guestSilenceMs=${Math.round(guestSilenceMs)}`
+      );
       await this.executeIdempotentTeardown('connection_lost', {
         subReason: this.abruptFaultSubReason ?? defaultSub,
         detectionStartedAtMs:
@@ -1164,7 +1375,9 @@ export class ApprovedWebRtcSessionController {
       sessionId: this.session.sessionId,
       callerAccountId:
         this.localRole === 'guest'
-          ? this.session.guestAccountId
+          ? this.mode === 'remote'
+            ? this.localAccountId
+            : this.session.guestAccountId
           : this.session.hostAccountId,
       nowMs: nowEpoch,
       livenessTimeoutMs: this.livenessTimeoutMs,
@@ -1325,12 +1538,14 @@ export class ApprovedWebRtcSessionController {
 
   private async sendSignalFrom(
     senderAccountId: string,
-    payload: WebRtcSignalPayload
+    payload: WebRtcSignalPayload,
+    targetAccountId?: string
   ): Promise<void> {
     if (this.closed) return;
     const sendRes = await window.elmDesktop.sendSessionSignal({
       sessionId: this.session.sessionId,
       senderAccountId,
+      ...(targetAccountId ? { targetAccountId } : {}),
       payload,
     });
     if (this.closed) return;
@@ -1338,7 +1553,35 @@ export class ApprovedWebRtcSessionController {
       this.handleAuthoritativeRemoteSessionEnded(sendRes.errorMessage);
       return;
     }
+    if (!sendRes.ok) {
+      console.warn(
+        `[ELM-WEBRTC] signal-send-failed type=${payload.type} sender=${senderAccountId} target=${targetAccountId ?? 'default'} status=${sendRes.status} code=${sendRes.errorCode ?? 'unknown'} msg=${sendRes.errorMessage ?? ''}`
+      );
+    }
     await this.pumpSignalsOnce();
+  }
+
+  private async broadcastHostSignalToAllViewers(
+    payload: WebRtcSignalPayload
+  ): Promise<void> {
+    if (this.closed) return;
+    if (this.mode === 'loopback') {
+      await this.sendSignalFrom(this.session.hostAccountId, payload);
+      return;
+    }
+    const targets: string[] = [];
+    if (this.primaryViewerAccountId) {
+      targets.push(this.primaryViewerAccountId);
+    }
+    for (const [viewerId, link] of this.extraViewerLinks.entries()) {
+      if (!link.closed && !targets.includes(viewerId)) {
+        targets.push(viewerId);
+      }
+    }
+    for (const targetId of targets) {
+      if (this.closed) return;
+      await this.sendSignalFrom(this.session.hostAccountId, payload, targetId);
+    }
   }
 
   private async pumpSignalsOnce(): Promise<void> {
@@ -1357,7 +1600,10 @@ export class ApprovedWebRtcSessionController {
         if (this.mode === 'loopback' || this.localRole === 'guest') {
           const guestPoll = await window.elmDesktop.pollSessionSignals({
             sessionId: this.session.sessionId,
-            receiverAccountId: this.session.guestAccountId,
+            receiverAccountId:
+              this.mode === 'remote'
+                ? this.localAccountId
+                : this.session.guestAccountId,
             afterSeq: this.guestAfterSeq,
           });
           if (this.closed) return;
@@ -1392,7 +1638,14 @@ export class ApprovedWebRtcSessionController {
               if (this.closed) return;
               if (env.seq <= this.hostAfterSeq) continue;
               this.hostAfterSeq = env.seq;
-              await this.handleSignalForHost(env.payload);
+              if (this.extraViewerLinks.has(env.senderAccountId)) {
+                await this.handleSignalForExtraViewer(
+                  env.senderAccountId,
+                  env.payload
+                );
+              } else {
+                await this.handleSignalForHost(env.payload);
+              }
             }
           }
         }
@@ -1436,9 +1689,14 @@ export class ApprovedWebRtcSessionController {
       }
       const answer = await this.pcGuest.createAnswer();
       await this.pcGuest.setLocalDescription(answer);
+      const guestSenderId =
+        this.mode === 'remote' ? this.localAccountId : this.session.guestAccountId;
+      console.log(
+        `[ELM-WEBRTC] guest-answered-offer localAccountId=${guestSenderId} activeTracks=${payload.activeTracks.length}`
+      );
       await window.elmDesktop.sendSessionSignal({
         sessionId: this.session.sessionId,
-        senderAccountId: this.session.guestAccountId,
+        senderAccountId: guestSenderId,
         payload: {
           type: 'answer',
           sdp: answer.sdp ?? '',
@@ -1557,6 +1815,9 @@ export class ApprovedWebRtcSessionController {
       await window.elmDesktop.sendSessionSignal({
         sessionId: this.session.sessionId,
         senderAccountId: this.session.hostAccountId,
+        ...(this.primaryViewerAccountId
+          ? { targetAccountId: this.primaryViewerAccountId }
+          : {}),
         payload: {
           type: 'answer',
           sdp: answer.sdp ?? '',
@@ -1588,6 +1849,17 @@ export class ApprovedWebRtcSessionController {
   }): Promise<void> {
     const run = async () => {
       if (this.closed || !this.pcHost) return;
+      if (
+        this.mode === 'remote' &&
+        this.localRole === 'host' &&
+        !this.primaryViewerAccountId
+      ) {
+        if (this.extraViewerLinks.size > 0) {
+          await this.syncHostTracksToExtraViewers();
+        }
+        this.emitChange();
+        return;
+      }
       if (this.pcHost.signalingState !== 'stable') {
         const currentSignalingState = (): RTCSignalingState | null =>
           this.pcHost?.signalingState ?? null;
@@ -1625,12 +1897,16 @@ export class ApprovedWebRtcSessionController {
         return;
       }
 
-      await this.sendSignalFrom(this.session.hostAccountId, {
-        type: 'offer',
-        sdp: offer.sdp ?? '',
-        activeTracks,
-        negotiationId,
-      });
+      await this.sendSignalFrom(
+        this.session.hostAccountId,
+        {
+          type: 'offer',
+          sdp: offer.sdp ?? '',
+          activeTracks,
+          negotiationId,
+        },
+        this.primaryViewerAccountId ?? undefined
+      );
       if (this.closed || !this.pcHost) {
         this.settleActiveNegotiation(negotiationId);
         return;
@@ -1655,6 +1931,9 @@ export class ApprovedWebRtcSessionController {
         await waitForAnswer;
       }
       if (this.closed) return;
+      if (this.extraViewerLinks.size > 0) {
+        void this.syncHostTracksToExtraViewers();
+      }
       this.emitChange();
     };
 
@@ -1703,12 +1982,15 @@ export class ApprovedWebRtcSessionController {
         this.activeNegotiation = { id: negotiationId, resolve, timerId };
       });
 
-      await this.sendSignalFrom(this.session.guestAccountId, {
-        type: 'offer',
-        sdp: offer.sdp ?? '',
-        activeTracks: this.buildActiveTrackDescriptors(),
-        negotiationId,
-      });
+      await this.sendSignalFrom(
+        this.mode === 'remote' ? this.localAccountId : this.session.guestAccountId,
+        {
+          type: 'offer',
+          sdp: offer.sdp ?? '',
+          activeTracks: this.buildActiveTrackDescriptors(),
+          negotiationId,
+        }
+      );
       if (this.closed || !this.pcGuest) {
         this.settleActiveNegotiation(negotiationId);
         return;
@@ -1731,6 +2013,9 @@ export class ApprovedWebRtcSessionController {
         await answerPromise;
       }
       if (this.closed) return;
+      if (this.extraViewerLinks.size > 0) {
+        void this.syncHostTracksToExtraViewers();
+      }
       this.emitChange();
     };
 
@@ -2076,7 +2361,10 @@ export class ApprovedWebRtcSessionController {
       );
       this.lastStatusBanner = `Switched screen source to ${newVideoTrack.label || selectedSourceId || 'new source'}.`;
 
-      await this.sendSignalFrom(this.session.hostAccountId, {
+      if (this.extraViewerLinks.size > 0) {
+        await this.syncHostTracksToExtraViewers();
+      }
+      await this.broadcastHostSignalToAllViewers({
         type: 'media-status',
         activeTracks: this.buildActiveTrackDescriptors(),
         sourceStatuses: {
@@ -2467,7 +2755,10 @@ export class ApprovedWebRtcSessionController {
       if (needsRenegotiation) {
         await this.renegotiateHostToGuest();
       } else {
-        await this.sendSignalFrom(this.session.hostAccountId, {
+        if (this.extraViewerLinks.size > 0) {
+          await this.syncHostTracksToExtraViewers();
+        }
+        await this.broadcastHostSignalToAllViewers({
           type: 'media-status',
           activeTracks: this.buildActiveTrackDescriptors(),
           sourceStatuses: {
@@ -2572,7 +2863,7 @@ export class ApprovedWebRtcSessionController {
           message: this.hostMediaState.deviceAudio.message,
         };
       }
-      await this.sendSignalFrom(this.session.hostAccountId, {
+      await this.broadcastHostSignalToAllViewers({
         type: 'media-status',
         activeTracks: this.buildActiveTrackDescriptors(),
         sourceStatuses,
@@ -2635,7 +2926,10 @@ export class ApprovedWebRtcSessionController {
       this.lastStatusBanner = `Host A stopped ${source} independently.`;
 
       if (source === 'screenVideo') {
-        await this.sendSignalFrom(this.session.hostAccountId, {
+        if (this.extraViewerLinks.size > 0) {
+          await this.syncHostTracksToExtraViewers();
+        }
+        await this.broadcastHostSignalToAllViewers({
           type: 'media-status',
           activeTracks: this.buildActiveTrackDescriptors(),
           sourceStatuses: {
@@ -2719,8 +3013,10 @@ export class ApprovedWebRtcSessionController {
 
     if (source !== 'screenVideo') {
       await this.renegotiateHostToGuest();
+    } else if (this.extraViewerLinks.size > 0) {
+      await this.syncHostTracksToExtraViewers();
     }
-    await this.sendSignalFrom(this.session.hostAccountId, {
+    await this.broadcastHostSignalToAllViewers({
       type: 'media-status',
       activeTracks: this.buildActiveTrackDescriptors(),
       sourceStatuses: {
@@ -2750,32 +3046,39 @@ export class ApprovedWebRtcSessionController {
       throw new Error('Chat message cannot be empty.');
     }
 
-    if (
-      !this.hostDataChannel ||
-      this.hostDataChannel.readyState !== 'open' ||
-      !this.guestDataChannel ||
-      this.guestDataChannel.readyState !== 'open'
-    ) {
+    if (params.sender === 'host') {
+      if (this.getAllOpenHostDataChannels().length === 0) {
+        await this.connectAcceptedSession();
+      }
+    } else if (!this.guestDataChannel || this.guestDataChannel.readyState !== 'open') {
       await this.connectAcceptedSession();
     }
 
-    const channel =
-      params.sender === 'host' ? this.hostDataChannel : this.guestDataChannel;
-    if (!channel || channel.readyState !== 'open') {
+    const targetChannels =
+      params.sender === 'host'
+        ? this.getAllOpenHostDataChannels()
+        : this.guestDataChannel && this.guestDataChannel.readyState === 'open'
+        ? [this.guestDataChannel]
+        : [];
+    if (targetChannels.length === 0) {
       throw new Error('WebRTC reliable DataChannel is not open.');
     }
 
+    const senderAccountId =
+      params.sender === 'host'
+        ? this.session.hostAccountId
+        : this.mode === 'remote'
+        ? this.localAccountId
+        : this.session.guestAccountId;
     const msg: EphemeralChatMessage = {
       messageId: crypto.randomUUID(),
       sessionId: this.session.sessionId,
-      senderAccountId:
-        params.sender === 'host'
-          ? this.session.hostAccountId
-          : this.session.guestAccountId,
+      senderAccountId,
       senderDisplayName: this.resolveOutgoingSenderName(
         params.senderDisplayName,
         params.sender
       ),
+      senderColorSlot: getParticipantColorSlot(this.session, senderAccountId),
       text: trimmed,
       sentAt: new Date().toISOString(),
     };
@@ -2784,7 +3087,14 @@ export class ApprovedWebRtcSessionController {
       this.messages.push(msg);
     }
 
-    channel.send(JSON.stringify(msg));
+    const serialized = JSON.stringify(msg);
+    for (const ch of targetChannels) {
+      try {
+        ch.send(serialized);
+      } catch {
+        // Ignore individual closed channel during multi-viewer broadcast
+      }
+    }
     this.updateMessageStatusMonotonic(msg.messageId, 'sent');
 
     // Allow microtask/SCTP loopback delivery to complete on receiving DataChannel
@@ -2942,8 +3252,870 @@ export class ApprovedWebRtcSessionController {
 
   public setHostViewerMicrophoneMuted(muted: boolean): WebRtcSessionSnapshot {
     this.hostViewerMicMutedLocally = Boolean(muted);
+    if (this.hostMixGainNode) {
+      this.hostMixGainNode.gain.value = this.hostViewerMicMutedLocally ? 0 : 1;
+    }
     this.emitChange();
     return this.getSnapshot();
+  }
+
+  /**
+   * Global Host Peer Mic Access toggle:
+   * - `granted = true`: unlocks microphone access for ALL connected viewers (and any future
+   *   viewers joining while active), enabling group voice via Host WebAudio mix-minus.
+   * - `granted = false`: immediately revokes and stops microphone capture for ALL viewers.
+   */
+  public setAllPeersMicAccess(granted: boolean): WebRtcSessionSnapshot {
+    if (this.closed) return this.getSnapshot();
+    const nextGranted = Boolean(granted);
+    this.peerMicAccessGranted = nextGranted;
+    this.hostViewerMicRequestSent = false;
+
+    const controlFrame = JSON.stringify({
+      __elmControl: 'peer-mic-grant',
+      sender: 'host',
+      granted: nextGranted,
+    });
+    for (const ch of this.getAllOpenHostDataChannels()) {
+      try {
+        ch.send(controlFrame);
+      } catch {
+        // Ignore closed channel
+      }
+    }
+
+    if (!nextGranted) {
+      for (const viewerId of Array.from(this.viewerMicSources.keys())) {
+        this.unregisterIncomingViewerMicStream(viewerId);
+      }
+      this.activeSpeakingViewerIds.clear();
+      this.remoteViewerMicActive = false;
+      this.hostReceivedViewerMicStream = null;
+      this.lastStatusBanner = 'Peer microphone access revoked for all viewers.';
+    } else {
+      this.lastStatusBanner =
+        'Peer microphone access granted to all viewers (group voice enabled).';
+    }
+    this.emitChange();
+    return this.getSnapshot();
+  }
+
+  private getAllOpenHostDataChannels(): RTCDataChannel[] {
+    const out: RTCDataChannel[] = [];
+    if (this.hostDataChannel && this.hostDataChannel.readyState === 'open') {
+      out.push(this.hostDataChannel);
+    }
+    for (const link of this.extraViewerLinks.values()) {
+      if (!link.closed && link.dc && link.dc.readyState === 'open') {
+        out.push(link.dc);
+      }
+    }
+    return out;
+  }
+
+  private relayChatMessageToOtherViewers(
+    msg: EphemeralChatMessage,
+    originAccountId: string
+  ): void {
+    const serialized = JSON.stringify(msg);
+    if (
+      this.primaryViewerAccountId &&
+      this.primaryViewerAccountId !== originAccountId &&
+      this.hostDataChannel &&
+      this.hostDataChannel.readyState === 'open'
+    ) {
+      try {
+        this.hostDataChannel.send(serialized);
+      } catch {
+        // Ignore
+      }
+    }
+    for (const [viewerId, link] of this.extraViewerLinks.entries()) {
+      if (
+        viewerId !== originAccountId &&
+        !link.closed &&
+        link.dc &&
+        link.dc.readyState === 'open'
+      ) {
+        try {
+          link.dc.send(serialized);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  }
+
+  private relayChatImageToOtherViewers(
+    msg: EphemeralChatMessage,
+    dataUrl: string,
+    mimeType: string,
+    originAccountId: string
+  ): void {
+    const frames = chunkChatImagePayload({
+      messageId: msg.messageId,
+      sessionId: msg.sessionId,
+      senderAccountId: msg.senderAccountId,
+      senderDisplayName: msg.senderDisplayName,
+      sentAt: msg.sentAt,
+      text: msg.text,
+      mimeType,
+      dataUrl,
+    });
+    const sendTo = (ch: RTCDataChannel | null) => {
+      if (!ch || ch.readyState !== 'open') return;
+      for (const frame of frames) {
+        try {
+          ch.send(JSON.stringify(frame));
+        } catch {
+          break;
+        }
+      }
+    };
+    if (
+      this.primaryViewerAccountId &&
+      this.primaryViewerAccountId !== originAccountId
+    ) {
+      sendTo(this.hostDataChannel);
+    }
+    for (const [viewerId, link] of this.extraViewerLinks.entries()) {
+      if (viewerId !== originAccountId && !link.closed) {
+        sendTo(link.dc);
+      }
+    }
+  }
+
+  private sendChatHistoryReplayToChannel(ch: RTCDataChannel): void {
+    if (this.closed || ch.readyState !== 'open' || this.messages.length === 0) {
+      return;
+    }
+    try {
+      const textOnlyHistory = this.messages.filter(
+        (m) => !this.imageAttachments[m.messageId]
+      );
+      if (textOnlyHistory.length > 0) {
+        ch.send(
+          JSON.stringify({
+            __elmControl: 'chat-history-replay',
+            sender: 'host',
+            sessionId: this.session.sessionId,
+            messages: textOnlyHistory,
+          })
+        );
+      }
+      // Replay any volatile in-memory image attachments via standard chunking
+      for (const msg of this.messages) {
+        const dataUrl = this.imageAttachments[msg.messageId];
+        if (!dataUrl) continue;
+        const mimeMatch = /^data:([^;]+);base64,/.exec(dataUrl);
+        const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
+        const frames = chunkChatImagePayload({
+          messageId: msg.messageId,
+          sessionId: msg.sessionId,
+          senderAccountId: msg.senderAccountId,
+          senderDisplayName: msg.senderDisplayName,
+          sentAt: msg.sentAt,
+          text: msg.text,
+          mimeType,
+          dataUrl,
+        });
+        for (const frame of frames) {
+          ch.send(JSON.stringify(frame));
+        }
+      }
+    } catch {
+      // Ignore replay failure on closing channel
+    }
+  }
+
+  private ensureViewerMicMixer(): AudioContext | null {
+    if (this.viewerMicMixerCtx) return this.viewerMicMixerCtx;
+    if (typeof AudioContext === 'undefined') return null;
+    try {
+      const ctx = new AudioContext();
+      const hostGain = ctx.createGain();
+      hostGain.gain.value = this.hostViewerMicMutedLocally ? 0 : 1;
+      hostGain.connect(ctx.destination);
+      this.viewerMicMixerCtx = ctx;
+      this.hostMixGainNode = hostGain;
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  private registerIncomingViewerMicStream(
+    viewerAccountId: string,
+    stream: MediaStream
+  ): void {
+    this.activeSpeakingViewerIds.add(viewerAccountId);
+    const ctx = this.ensureViewerMicMixer();
+    if (!ctx) return;
+    const prev = this.viewerMicSources.get(viewerAccountId);
+    if (prev) {
+      try {
+        prev.source.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    try {
+      const source = ctx.createMediaStreamSource(stream);
+      this.viewerMicSources.set(viewerAccountId, { stream, source });
+      this.rebuildViewerMicMixGraph();
+    } catch {
+      // Ignore if AudioContext cannot bind stream
+    }
+  }
+
+  private unregisterIncomingViewerMicStream(viewerAccountId: string): void {
+    this.activeSpeakingViewerIds.delete(viewerAccountId);
+    const entry = this.viewerMicSources.get(viewerAccountId);
+    if (entry) {
+      try {
+        entry.source.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.viewerMicSources.delete(viewerAccountId);
+      this.rebuildViewerMicMixGraph();
+    }
+  }
+
+  private rebuildViewerMicMixGraph(): void {
+    const ctx = this.viewerMicMixerCtx;
+    if (!ctx) return;
+    // Disconnect all sources first to rebuild clean mix-minus routing
+    for (const { source } of this.viewerMicSources.values()) {
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    // 1. Route all active viewer mics to Host speakers (respecting Host local mute)
+    if (this.hostMixGainNode) {
+      for (const { source } of this.viewerMicSources.values()) {
+        source.connect(this.hostMixGainNode);
+      }
+    }
+    // 2. Mix-minus for Primary Viewer (hears all other viewers except self)
+    if (
+      this.primaryViewerAccountId &&
+      this.pcHost &&
+      this.viewerMicSources.size > 0
+    ) {
+      if (!this.primaryMixMinusDest) {
+        this.primaryMixMinusDest = ctx.createMediaStreamDestination();
+        const mixTrack = this.primaryMixMinusDest.stream.getAudioTracks()[0];
+        if (mixTrack) {
+          this.pcHost.addTrack(mixTrack, this.primaryMixMinusDest.stream);
+          void this.renegotiateHostToGuest();
+        }
+      }
+      for (const [srcId, { source }] of this.viewerMicSources.entries()) {
+        if (srcId !== this.primaryViewerAccountId && this.primaryMixMinusDest) {
+          source.connect(this.primaryMixMinusDest);
+        }
+      }
+    }
+    // 3. Mix-minus for each Extra Viewer (hears all other viewers except self)
+    for (const [viewerId, link] of this.extraViewerLinks.entries()) {
+      if (link.closed) continue;
+      if (!link.mixMinusDest && this.viewerMicSources.size > 0) {
+        link.mixMinusDest = ctx.createMediaStreamDestination();
+        const mixTrack = link.mixMinusDest.stream.getAudioTracks()[0];
+        if (mixTrack) {
+          link.peerGroupAudioSender = link.pc.addTrack(
+            mixTrack,
+            link.mixMinusDest.stream
+          );
+          void this.renegotiateExtraViewer(link);
+        }
+      }
+      if (link.mixMinusDest) {
+        for (const [srcId, { source }] of this.viewerMicSources.entries()) {
+          if (srcId !== viewerId) {
+            source.connect(link.mixMinusDest);
+          }
+        }
+      }
+    }
+  }
+
+  private teardownViewerMicMixer(): void {
+    for (const { source } of this.viewerMicSources.values()) {
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.viewerMicSources.clear();
+    this.activeSpeakingViewerIds.clear();
+    this.primaryMixMinusDest = null;
+    if (this.viewerMicMixerCtx) {
+      void this.viewerMicMixerCtx.close().catch(() => undefined);
+      this.viewerMicMixerCtx = null;
+      this.hostMixGainNode = null;
+    }
+  }
+
+  /**
+   * Synchronizes the Host's star-topology peer connections with the latest
+   * server-authoritative `ApprovedSessionSummary.viewers` list (up to 4 viewers).
+   */
+  private detachPrimaryViewerOnly(reason: string): void {
+    const departedId = this.primaryViewerAccountId;
+    if (!departedId && !this.hostDataChannel) return;
+    console.log(
+      `[ELM-WEBRTC] detachPrimaryViewerOnly primaryViewer=${departedId ?? 'none'} reason=${reason} remainingExtraViewers=${this.extraViewerLinks.size}`
+    );
+    if (departedId) {
+      this.unregisterIncomingViewerMicStream(departedId);
+    }
+    try {
+      this.hostDataChannel?.close();
+    } catch {
+      // Ignore
+    }
+    this.hostDataChannel = null;
+    this.primaryViewerAccountId = null;
+    this.primaryMixMinusDest = null;
+    this.remoteViewerMicActive = this.activeSpeakingViewerIds.size > 0;
+    this.emitChange();
+  }
+
+  public syncSessionViewers(updatedSession: ApprovedSessionSummary): void {
+    if (this.closed || updatedSession.sessionId !== this.session.sessionId) {
+      return;
+    }
+    this.session = updatedSession;
+    if (this.mode !== 'remote' || this.localRole !== 'host') {
+      this.emitChange();
+      return;
+    }
+
+    const currentViewers = getSessionViewers(updatedSession);
+    const activeIds = new Set(currentViewers.map((v) => v.accountId));
+
+    // 1. Handle primary viewer departure while other viewers remain
+    if (
+      this.primaryViewerAccountId &&
+      !activeIds.has(this.primaryViewerAccountId)
+    ) {
+      this.detachPrimaryViewerOnly('server_viewer_list_updated');
+    }
+
+    // 2. Remove departed extra viewers
+    for (const [viewerId] of Array.from(this.extraViewerLinks.entries())) {
+      if (!activeIds.has(viewerId)) {
+        console.log(
+          `[ELM-WEBRTC] syncSessionViewers removing departed extra viewer=${viewerId}`
+        );
+        this.removeExtraViewerLink(viewerId);
+      }
+    }
+
+    // 3. Add newly joined viewers into extraViewerLinks
+    for (const viewer of currentViewers) {
+      if (
+        viewer.accountId !== this.primaryViewerAccountId &&
+        !this.extraViewerLinks.has(viewer.accountId)
+      ) {
+        console.log(
+          `[ELM-WEBRTC] syncSessionViewers adding extra viewer=${viewer.accountId} (${viewer.friendCode}) slot=${viewer.colorSlot}`
+        );
+        this.addExtraViewerLink(viewer);
+      }
+    }
+
+    this.emitChange();
+  }
+
+  private addExtraViewerLink(viewer: SessionViewerSummary): void {
+    if (this.closed || this.extraViewerLinks.has(viewer.accountId)) return;
+    const rtcConfig: RTCConfiguration = {
+      iceServers: STUN_ICE_SERVERS.map((s) => ({ urls: s.urls })),
+      iceCandidatePoolSize: 2,
+    };
+    const pc = new RTCPeerConnection(rtcConfig);
+    const link: ExtraViewerLink = {
+      viewer,
+      pc,
+      dc: null,
+      senders: new Map(),
+      pendingIceCandidates: [],
+      negotiationQueue: Promise.resolve(),
+      mixMinusDest: null,
+      peerGroupAudioSender: null,
+      incomingMicStream: null,
+      lastHeartbeatPerfMs: performance.now(),
+      livenessArmed: false,
+      preOpenIceRestartAttempted: false,
+      iceRestartInProgress: false,
+      closed: false,
+    };
+    this.extraViewerLinks.set(viewer.accountId, link);
+
+    const checkExtraTransport = () => {
+      if (this.closed || link.closed) return;
+      const conn = pc.connectionState;
+      const ice = pc.iceConnectionState;
+      console.log(
+        `[ELM-WEBRTC] extra-viewer-state viewer=${viewer.accountId} PC=${conn} ICE=${ice} dc=${link.dc?.readyState ?? 'none'}`
+      );
+      if (conn === 'failed' || ice === 'failed') {
+        if (link.dc?.readyState !== 'open' && !link.preOpenIceRestartAttempted) {
+          link.preOpenIceRestartAttempted = true;
+          link.iceRestartInProgress = true;
+          console.warn(
+            `[ELM-WEBRTC] extra-viewer pre-open ICE restart viewer=${viewer.accountId}`
+          );
+          if (typeof pc.restartIce === 'function') {
+            pc.restartIce();
+          }
+          void this.renegotiateExtraViewer(link, { iceRestart: true }).finally(
+            () => {
+              link.iceRestartInProgress = false;
+            }
+          );
+          return;
+        }
+        console.warn(
+          `[ELM-WEBRTC] extra-viewer transport failed viewer=${viewer.accountId} -> removing viewer only`
+        );
+        this.removeExtraViewerLink(viewer.accountId);
+        this.emitChange();
+        return;
+      }
+      this.emitChange();
+    };
+    pc.onconnectionstatechange = checkExtraTransport;
+    pc.oniceconnectionstatechange = checkExtraTransport;
+
+    pc.onicecandidate = (event) => {
+      if (this.closed || link.closed || !event.candidate) return;
+      void this.sendSignalFrom(
+        this.session.hostAccountId,
+        {
+          type: 'ice-candidate',
+          candidate: event.candidate.candidate,
+          sdpMid: event.candidate.sdpMid,
+          sdpMLineIndex: event.candidate.sdpMLineIndex,
+        },
+        viewer.accountId
+      );
+    };
+
+    pc.ontrack = (event) => {
+      if (this.closed || link.closed || event.track.kind !== 'audio') return;
+      const stream = event.streams[0] ?? new MediaStream([event.track]);
+      link.incomingMicStream = stream;
+      this.remoteViewerMicActive = true;
+      this.registerIncomingViewerMicStream(viewer.accountId, stream);
+      event.track.onended = () => {
+        if (link.incomingMicStream === stream) {
+          link.incomingMicStream = null;
+        }
+        this.unregisterIncomingViewerMicStream(viewer.accountId);
+        this.remoteViewerMicActive = this.activeSpeakingViewerIds.size > 0;
+        this.emitChange();
+      };
+      this.emitChange();
+    };
+
+    // Attach all currently active Host media tracks immediately
+    for (const [source, entry] of this.hostSenders.entries()) {
+      try {
+        const sender = pc.addTrack(entry.track, entry.stream);
+        link.senders.set(source, sender);
+        console.log(
+          `[ELM-WEBRTC] extra-viewer attached active track viewer=${viewer.accountId} source=${source} trackId=${entry.track.id}`
+        );
+      } catch {
+        // Ignore track attachment error
+      }
+    }
+
+    const dc = pc.createDataChannel('elm-private-chat', { ordered: true });
+    link.dc = dc;
+    dc.onopen = () => {
+      if (this.closed || link.closed) return;
+      const nowPerf = performance.now();
+      link.lastHeartbeatPerfMs = nowPerf;
+      link.livenessArmed = true;
+      console.log(
+        `[ELM-WEBRTC] extra-viewer.dc.onopen viewer=${viewer.accountId} activeTracks=${this.hostSenders.size}`
+      );
+      // 0. Send an immediate liveness heartbeat so the viewer resets its timer immediately
+      try {
+        dc.send(
+          JSON.stringify({
+            __elmControl: 'liveness-heartbeat',
+            sender: 'host',
+            sessionId: this.session.sessionId,
+          })
+        );
+      } catch {
+        // Ignore
+      }
+      // 1. Replay current in-memory group chat messages to the newly joined viewer
+      this.sendChatHistoryReplayToChannel(dc);
+      // 2. Sync current global peer mic access state
+      if (this.peerMicAccessGranted) {
+        try {
+          dc.send(
+            JSON.stringify({
+              __elmControl: 'peer-mic-grant',
+              sender: 'host',
+              granted: true,
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
+      // 3. Sync active media status to the newly opened viewer
+      if (this.hostSenders.size > 0) {
+        void this.sendSignalFrom(
+          this.session.hostAccountId,
+          {
+            type: 'media-status',
+            activeTracks: this.buildActiveTrackDescriptors(),
+            sourceStatuses: {},
+          },
+          viewer.accountId
+        );
+      }
+      this.emitChange();
+    };
+    dc.onmessage = (event) => {
+      if (this.closed || link.closed) return;
+      this.handleExtraViewerDataChannelMessage(link, String(event.data));
+    };
+    dc.onclose = () => {
+      this.emitChange();
+    };
+
+    void this.renegotiateExtraViewer(link);
+  }
+
+  private handleExtraViewerDataChannelMessage(
+    link: ExtraViewerLink,
+    raw: string
+  ): void {
+    try {
+      const parsed = JSON.parse(raw) as (EphemeralChatMessage | ChatImageChunkFrame) & {
+        __elmControl?: string;
+        __elmImageChunk?: true;
+        sender?: 'host' | 'guest';
+        active?: boolean;
+        messageId?: string;
+        messageIds?: string[];
+        sessionId?: string;
+      };
+
+      if (parsed && parsed.__elmControl === 'liveness-heartbeat') {
+        if (parsed.sender === 'guest') {
+          const nowPerf = performance.now();
+          link.lastHeartbeatPerfMs = nowPerf;
+          if (!this.guestHeartbeatSuppressed) {
+            this.lastGuestHeartbeatPerfMs = nowPerf;
+          }
+        }
+        return;
+      }
+
+      if (parsed && parsed.__elmControl === 'teardown-notice') {
+        console.log(
+          `[ELM-WEBRTC] extra-viewer sent teardown-notice viewer=${link.viewer.accountId} -> removing viewer only`
+        );
+        this.removeExtraViewerLink(link.viewer.accountId);
+        this.emitChange();
+        return;
+      }
+
+      if (parsed && parsed.__elmControl === 'viewer-mic-state') {
+        if (!parsed.active) {
+          this.unregisterIncomingViewerMicStream(link.viewer.accountId);
+          link.incomingMicStream = null;
+        }
+        this.remoteViewerMicActive = this.activeSpeakingViewerIds.size > 0;
+        this.emitChange();
+        return;
+      }
+
+      if (parsed && parsed.__elmControl === 'chat-delivered' && parsed.messageId) {
+        if (this.updateMessageStatusMonotonic(parsed.messageId, 'delivered')) {
+          this.emitChange();
+        }
+        return;
+      }
+
+      if (
+        parsed &&
+        parsed.__elmControl === 'chat-seen' &&
+        Array.isArray(parsed.messageIds)
+      ) {
+        let changed = false;
+        for (const id of parsed.messageIds) {
+          if (typeof id === 'string' && this.updateMessageStatusMonotonic(id, 'seen')) {
+            changed = true;
+          }
+        }
+        if (changed) this.emitChange();
+        return;
+      }
+
+      if (parsed && parsed.__elmImageChunk) {
+        const completed = this.imageReassemblyBuffer.acceptChunk(
+          parsed as ChatImageChunkFrame,
+          this.session.sessionId
+        );
+        if (completed) {
+          const resolvedMsg: EphemeralChatMessage = {
+            ...completed.message,
+            senderAccountId: link.viewer.accountId,
+            senderDisplayName:
+              completed.message.senderDisplayName || link.viewer.displayName,
+            senderColorSlot: link.viewer.colorSlot,
+          };
+          if (!this.messages.some((m) => m.messageId === resolvedMsg.messageId)) {
+            this.messages.push(resolvedMsg);
+          }
+          this.imageAttachments[resolvedMsg.messageId] = completed.dataUrl;
+          const mimeType =
+            /^data:([^;]+);base64,/.exec(completed.dataUrl)?.[1] ?? 'image/png';
+          this.relayChatImageToOtherViewers(
+            resolvedMsg,
+            completed.dataUrl,
+            mimeType,
+            link.viewer.accountId
+          );
+          if (link.dc && link.dc.readyState === 'open') {
+            link.dc.send(
+              JSON.stringify({
+                __elmControl: 'chat-delivered',
+                sender: 'host',
+                sessionId: this.session.sessionId,
+                messageId: resolvedMsg.messageId,
+              })
+            );
+          }
+          this.emitChange();
+        }
+        return;
+      }
+
+      if (
+        parsed &&
+        'messageId' in parsed &&
+        parsed.messageId &&
+        parsed.sessionId === this.session.sessionId &&
+        !this.messages.some((m) => m.messageId === parsed.messageId)
+      ) {
+        const rawMsg = parsed as EphemeralChatMessage;
+        const resolvedMsg: EphemeralChatMessage = {
+          ...rawMsg,
+          senderAccountId: link.viewer.accountId,
+          senderDisplayName: rawMsg.senderDisplayName || link.viewer.displayName,
+          senderColorSlot: link.viewer.colorSlot,
+        };
+        this.messages.push(resolvedMsg);
+        this.relayChatMessageToOtherViewers(resolvedMsg, link.viewer.accountId);
+        if (link.dc && link.dc.readyState === 'open') {
+          link.dc.send(
+            JSON.stringify({
+              __elmControl: 'chat-delivered',
+              sender: 'host',
+              sessionId: this.session.sessionId,
+              messageId: resolvedMsg.messageId,
+            })
+          );
+        }
+        this.emitChange();
+      }
+    } catch {
+      // Ignore malformed frame
+    }
+  }
+
+  private removeExtraViewerLink(viewerAccountId: string): void {
+    const link = this.extraViewerLinks.get(viewerAccountId);
+    if (!link) return;
+    link.closed = true;
+    this.extraViewerLinks.delete(viewerAccountId);
+    this.unregisterIncomingViewerMicStream(viewerAccountId);
+    try {
+      link.dc?.close();
+    } catch {
+      // Ignore
+    }
+    try {
+      link.pc.close();
+    } catch {
+      // Ignore
+    }
+    this.remoteViewerMicActive = this.activeSpeakingViewerIds.size > 0;
+  }
+
+  private async renegotiateExtraViewer(
+    link: ExtraViewerLink,
+    options?: { readonly iceRestart?: boolean }
+  ): Promise<void> {
+    const run = async () => {
+      if (this.closed || link.closed) return;
+      try {
+        const activeTracks = this.buildActiveTrackDescriptors();
+        const offer = await link.pc.createOffer(
+          options?.iceRestart ? { iceRestart: true } : undefined
+        );
+        if (this.closed || link.closed) return;
+        await link.pc.setLocalDescription(offer);
+        console.log(
+          `[ELM-WEBRTC] host-send-offer-to-extra viewer=${link.viewer.accountId} activeTracks=${activeTracks.length} iceRestart=${Boolean(options?.iceRestart)}`
+        );
+        await this.sendSignalFrom(
+          this.session.hostAccountId,
+          {
+            type: 'offer',
+            sdp: offer.sdp ?? '',
+            activeTracks,
+            negotiationId: crypto.randomUUID(),
+          },
+          link.viewer.accountId
+        );
+      } catch (err) {
+        console.warn(
+          `[ELM-WEBRTC] renegotiateExtraViewer error viewer=${link.viewer.accountId}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    };
+    link.negotiationQueue = link.negotiationQueue.then(run, run);
+    return link.negotiationQueue;
+  }
+
+  private async syncHostTracksToExtraViewers(): Promise<void> {
+    if (this.closed || this.extraViewerLinks.size === 0) return;
+    const sources: MediaSourceKind[] = [
+      'screenVideo',
+      'microphoneAudio',
+      'deviceAudio',
+    ];
+    for (const link of this.extraViewerLinks.values()) {
+      if (link.closed) continue;
+      let needsRenegotiation = false;
+      for (const source of sources) {
+        const hostEntry = this.hostSenders.get(source);
+        const existingSender = link.senders.get(source);
+        if (hostEntry) {
+          if (existingSender) {
+            if (existingSender.track !== hostEntry.track) {
+              try {
+                await existingSender.replaceTrack(hostEntry.track);
+              } catch {
+                needsRenegotiation = true;
+              }
+            }
+          } else {
+            try {
+              const sender = link.pc.addTrack(hostEntry.track, hostEntry.stream);
+              link.senders.set(source, sender);
+              needsRenegotiation = true;
+            } catch {
+              // Ignore
+            }
+          }
+        } else if (existingSender) {
+          if (source === 'screenVideo') {
+            try {
+              await existingSender.replaceTrack(null);
+            } catch {
+              // Ignore
+            }
+          } else {
+            try {
+              link.pc.removeTrack(existingSender);
+              link.senders.delete(source);
+              needsRenegotiation = true;
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+      if (needsRenegotiation) {
+        void this.renegotiateExtraViewer(link);
+      } else {
+        void this.sendSignalFrom(
+          this.session.hostAccountId,
+          {
+            type: 'media-status',
+            activeTracks: this.buildActiveTrackDescriptors(),
+            sourceStatuses: {},
+          },
+          link.viewer.accountId
+        );
+      }
+    }
+  }
+
+  private async handleSignalForExtraViewer(
+    viewerAccountId: string,
+    payload: WebRtcSignalPayload
+  ): Promise<void> {
+    const link = this.extraViewerLinks.get(viewerAccountId);
+    if (!link || link.closed || this.closed) return;
+    if (payload.type === 'answer') {
+      if (link.pc.signalingState !== 'have-local-offer') return;
+      try {
+        await link.pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+        while (link.pendingIceCandidates.length > 0 && !link.closed) {
+          const queued = link.pendingIceCandidates.shift()!;
+          await link.pc.addIceCandidate(queued).catch(() => undefined);
+        }
+      } catch {
+        // Ignore stale answer
+      }
+      this.emitChange();
+    } else if (payload.type === 'offer') {
+      try {
+        if (link.pc.signalingState === 'have-local-offer') {
+          await link.pc.setLocalDescription({ type: 'rollback' }).catch(() => undefined);
+        }
+        await link.pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
+        while (link.pendingIceCandidates.length > 0 && !link.closed) {
+          const queued = link.pendingIceCandidates.shift()!;
+          await link.pc.addIceCandidate(queued).catch(() => undefined);
+        }
+        const answer = await link.pc.createAnswer();
+        await link.pc.setLocalDescription(answer);
+        await this.sendSignalFrom(
+          this.session.hostAccountId,
+          {
+            type: 'answer',
+            sdp: answer.sdp ?? '',
+            ...(payload.negotiationId ? { negotiationId: payload.negotiationId } : {}),
+          },
+          viewerAccountId
+        );
+      } catch {
+        // Ignore
+      }
+      this.emitChange();
+    } else if (payload.type === 'ice-candidate') {
+      const candidateInit: RTCIceCandidateInit = {
+        candidate: payload.candidate,
+        sdpMid: payload.sdpMid,
+        sdpMLineIndex: payload.sdpMLineIndex,
+      };
+      if (!link.pc.remoteDescription) {
+        link.pendingIceCandidates.push(candidateInit);
+        return;
+      }
+      await link.pc.addIceCandidate(candidateInit).catch(() => undefined);
+    }
   }
 
   /**
@@ -3039,9 +4211,11 @@ export class ApprovedWebRtcSessionController {
           ? this.hostDataChannel
           : this.guestDataChannel
         : null;
+    const hasAnyOpenHostDc =
+      this.localRole === 'host' && this.getAllOpenHostDataChannels().length > 0;
     const dcState =
       this.mode === 'remote'
-        ? activeDc?.readyState === 'open'
+        ? hasAnyOpenHostDc || activeDc?.readyState === 'open'
           ? 'open'
           : activeDc?.readyState === 'connecting'
           ? 'connecting'
@@ -3054,10 +4228,19 @@ export class ApprovedWebRtcSessionController {
         ? 'connecting'
         : 'closed';
 
+    const fallbackExtraPc =
+      this.mode === 'remote' &&
+      this.localRole === 'host' &&
+      !this.primaryViewerAccountId
+        ? Array.from(this.extraViewerLinks.values()).find((l) => !l.closed)?.pc ??
+          null
+        : null;
     const primaryPc =
       this.mode === 'remote'
         ? this.localRole === 'host'
-          ? this.pcHost
+          ? this.primaryViewerAccountId
+            ? this.pcHost
+            : fallbackExtraPc ?? this.pcHost
           : this.pcGuest
         : this.pcGuest;
     const dcForMeta =
@@ -3082,6 +4265,9 @@ export class ApprovedWebRtcSessionController {
       remoteViewerMicActive: this.remoteViewerMicActive,
       hostViewerMicMutedLocally: this.hostViewerMicMutedLocally,
       hostViewerMicRequestSent: this.hostViewerMicRequestSent,
+      peerMicAccessGranted: this.peerMicAccessGranted,
+      activeSpeakingViewerIds: Array.from(this.activeSpeakingViewerIds),
+      viewers: getSessionViewers(this.session),
       hostReceivedViewerMicStream: this.hostReceivedViewerMicStream,
       hostMediaState: { ...this.hostMediaState },
       guestReceivedTracks,
@@ -3365,7 +4551,12 @@ export class ApprovedWebRtcSessionController {
     this.remoteViewerMicActive = false;
     this.hostViewerMicMutedLocally = false;
     this.hostViewerMicRequestSent = false;
+    this.peerMicAccessGranted = false;
     this.hostReceivedViewerMicStream = null;
+    for (const viewerId of Array.from(this.extraViewerLinks.keys())) {
+      this.removeExtraViewerLink(viewerId);
+    }
+    this.teardownViewerMicMixer();
     this.permissionsInvalidated = true;
     for (const src of [
       'screenVideo',
@@ -3518,7 +4709,9 @@ export class ApprovedWebRtcSessionController {
       callerAccountId:
         options?.initiatedByAccountId ??
         (this.localRole === 'guest'
-          ? this.session.guestAccountId
+          ? this.mode === 'remote'
+            ? this.localAccountId
+            : this.session.guestAccountId
           : this.session.hostAccountId),
       detectionTimeMs: receipt.detectionTimeMs,
     });

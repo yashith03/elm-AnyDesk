@@ -895,6 +895,7 @@ test('Phase 8E/8F & Phase 7: Missing snapshot on POST /invites and POST /session
                 'invite_cancel',
                 'session_heartbeat',
                 'mutation_snapshots',
+                'multi_viewer_sessions',
               ],
             }
           : {}),

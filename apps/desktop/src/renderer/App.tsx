@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  getSessionViewers,
   INVITE_TIMEOUT_MS,
   type AccountProfile,
   type HostMediaSelection,
@@ -28,6 +29,10 @@ import {
   SUPPORTED_CHAT_IMAGE_MIME_TYPES,
   validateChatImageAttachment,
 } from '../shared/chat-attachments';
+import {
+  getChatBubbleColors,
+  resolveChatBubbleColorSlot,
+} from '../shared/chat-colors';
 import { formatIncomingRequestHeadline } from '../shared/incoming-request';
 import {
   buildOutgoingPeerContactCard,
@@ -863,7 +868,10 @@ export function App(): React.ReactElement {
 
     const isRemoteSession = account?.provider !== 'test-double';
     const localRole: 'host' | 'guest' =
-      account?.accountId === currentSession.guestAccountId ? 'guest' : 'host';
+      account?.accountId === currentSession.hostAccountId ? 'host' : 'guest';
+    console.log(
+      `[ELM-SESSION] initController sessionId=${currentSession.sessionId} localRole=${localRole} localAccountId=${account?.accountId ?? 'none'} hostAccountId=${currentSession.hostAccountId} guestAccountId=${currentSession.guestAccountId} viewers=${(currentSession.viewers ?? []).map((v) => v.accountId).join(',')}`
+    );
 
     const peerCode =
       localRole === 'host'
@@ -911,7 +919,7 @@ export function App(): React.ReactElement {
         }
         setWebrtcSnap(nextSnap);
         void window.elmDesktop.syncVolatileSessionUiState({
-          session: nextSnap.teardownReceipt ? null : currentSession,
+          session: nextSnap.teardownReceipt ? null : controller.session,
           currentAccount: account,
           connectionState: nextSnap.connectionState,
           dataChannelState: nextSnap.dataChannelState,
@@ -928,6 +936,7 @@ export function App(): React.ReactElement {
       {
         mode: isRemoteSession ? 'remote' : 'loopback',
         localRole,
+        localAccountId: account?.accountId,
         onGuestViewerCleared: clearGuestMediaElements,
         localContactCard,
         onPeerContactReceived: (contact) => {
@@ -1097,7 +1106,7 @@ export function App(): React.ReactElement {
         const ctrl = webrtcControllerRef.current;
         if (!ctrl) return;
         const defaultRole =
-          account?.accountId === ctrl.session.guestAccountId ? 'guest' : 'host';
+          account?.accountId === ctrl.session.hostAccountId ? 'host' : 'guest';
         const activeSender = senderOverride ?? defaultRole;
         const localProfileName =
           deviceSetupState?.localProfile?.name?.trim() ||
@@ -1722,6 +1731,17 @@ export function App(): React.ReactElement {
     account?.accountId,
   ]);
 
+  // Sync multi-viewer membership changes into the active Host WebRTC controller
+  useEffect(() => {
+    if (metadata?.windowRole !== 'main') return;
+    const active = snapshot?.activeSession;
+    const ctrl = webrtcControllerRef.current;
+    if (!active || !ctrl || ctrl.session.sessionId !== active.sessionId) {
+      return;
+    }
+    ctrl.syncSessionViewers(active);
+  }, [metadata?.windowRole, snapshot?.activeSession]);
+
   useEffect(() => {
     if (metadata?.windowRole !== 'main') return;
     if (!isHostInActiveSession || !snapshot?.activeSession || !webrtcSnap) {
@@ -1742,6 +1762,10 @@ export function App(): React.ReactElement {
       ),
       peerMicMutedLocally: webrtcSnap.hostViewerMicMutedLocally,
       peerMicRequestPending: webrtcSnap.hostViewerMicRequestSent,
+      peerMicAccessGranted: webrtcSnap.peerMicAccessGranted,
+      activeSpeakingViewerIds: webrtcSnap.activeSpeakingViewerIds,
+      viewers: getSessionViewers(snapshot.activeSession),
+      pendingIncomingInviteCount: snapshot.incomingInvites.length,
       isStartingShare,
       isStartingMic,
       isStartingDeviceSound,
@@ -1754,6 +1778,7 @@ export function App(): React.ReactElement {
     metadata?.windowRole,
     isHostInActiveSession,
     snapshot?.activeSession,
+    snapshot?.incomingInvites.length,
     webrtcSnap,
     isStartingShare,
     isStartingMic,
@@ -2191,8 +2216,15 @@ export function App(): React.ReactElement {
     action: 'accept' | 'decline'
   ) => {
     clearAlerts();
+    const joiningActiveHostSession = Boolean(
+      isHostInActiveSession && snapshot?.activeSession
+    );
+    const effectiveAcceptMedia = joiningActiveHostSession
+      ? snapshot!.activeSession!.hostMediaSelection
+      : preAcceptMedia;
     if (
       action === 'accept' &&
+      !joiningActiveHostSession &&
       invite.intent !== 'invite' &&
       preAcceptMedia.screenVideo &&
       preAcceptScreenSourceId
@@ -2205,7 +2237,7 @@ export function App(): React.ReactElement {
     const res = await window.elmDesktop.respondToInvite({
       inviteId: invite.inviteId,
       action,
-      mediaSelection: action === 'accept' ? preAcceptMedia : undefined,
+      mediaSelection: action === 'accept' ? effectiveAcceptMedia : undefined,
     });
     if (!res.ok || !res.data) {
       setErrorCode(res.errorCode ?? 'RESPOND_ERROR');
@@ -2271,9 +2303,9 @@ export function App(): React.ReactElement {
         {
           subReason:
             account?.accountId ===
-            webrtcControllerRef.current.session.guestAccountId
-              ? 'top_bar_guest_b'
-              : 'top_bar_host_a',
+            webrtcControllerRef.current.session.hostAccountId
+              ? 'top_bar_host_a'
+              : 'top_bar_guest_b',
           initiatedByAccountId: account?.accountId ?? null,
         }
       );
@@ -2468,24 +2500,22 @@ export function App(): React.ReactElement {
   const handleToggleHostPeerMic = () => {
     const ctrl = webrtcControllerRef.current;
     if (!ctrl || !webrtcSnap) return;
-    if (
-      webrtcSnap.remoteViewerMicActive ||
-      webrtcSnap.hostReceivedViewerMicStream
-    ) {
-      ctrl.setHostViewerMicrophoneMuted(!webrtcSnap.hostViewerMicMutedLocally);
-      return;
-    }
-    const sent = ctrl.requestViewerMicrophone();
-    if (sent) {
-      showToast('Requested Viewer to turn on microphone.');
+    const nextGrant = !webrtcSnap.peerMicAccessGranted;
+    ctrl.setAllPeersMicAccess(nextGrant);
+    if (nextGrant) {
+      showToast('Microphone access granted to all viewers.');
     } else {
-      showToast('DataChannel is not open yet.', 'error');
+      showToast('Microphone access revoked from all viewers.');
     }
   };
 
   const handleToggleViewerMic = async () => {
     const ctrl = webrtcControllerRef.current;
     if (!ctrl) return;
+    if (!webrtcSnap?.viewerMicActive && !webrtcSnap?.peerMicAccessGranted) {
+      showToast('Host has not granted peer microphone access yet.', 'error');
+      return;
+    }
     const nextSnap = await ctrl.toggleViewerMicrophone();
     if (nextSnap.viewerMicStatus === 'permission_denied') {
       showToast(
@@ -2587,7 +2617,7 @@ export function App(): React.ReactElement {
       return;
     }
     const activeSender: 'host' | 'guest' =
-      account?.accountId === ctrl.session.guestAccountId ? 'guest' : 'host';
+      account?.accountId === ctrl.session.hostAccountId ? 'host' : 'guest';
 
     const localProfileName =
       deviceSetupState?.localProfile?.name?.trim() ||
@@ -3010,7 +3040,10 @@ export function App(): React.ReactElement {
               className="danger-btn"
               onClick={handleDisconnectSession}
             >
-              Disconnect
+              {!isHostInActiveSession &&
+              getSessionViewers(snapshot.activeSession).length >= 2
+                ? 'Leave Session'
+                : 'Disconnect'}
             </button>
           )}
           {(deviceSetupState?.profileCompleted || account) && (
@@ -3604,15 +3637,23 @@ export function App(): React.ReactElement {
                               : 'toolbar-icon-btn'
                           }
                           aria-pressed={webrtcSnap.viewerMicActive}
+                          disabled={
+                            !webrtcSnap.viewerMicActive &&
+                            !webrtcSnap.peerMicAccessGranted
+                          }
                           title={
                             webrtcSnap.viewerMicActive
                               ? 'Your microphone is ON. Click to turn OFF.'
-                              : 'Your microphone is OFF. Click to turn ON.'
+                              : webrtcSnap.peerMicAccessGranted
+                              ? 'Host granted mic access. Click to turn ON.'
+                              : 'Locked by Host — waiting for Host to allow peer mics.'
                           }
                           aria-label={
                             webrtcSnap.viewerMicActive
                               ? 'Turn off my microphone'
-                              : 'Turn on my microphone'
+                              : webrtcSnap.peerMicAccessGranted
+                              ? 'Turn on my microphone'
+                              : 'Microphone locked by Host'
                           }
                           onClick={() => void handleToggleViewerMic()}
                         >
@@ -3929,20 +3970,42 @@ export function App(): React.ReactElement {
                               ? webrtcSnap.messageStatusesById[m.messageId] ??
                                 'sent'
                               : null;
+                            const colorSlot = resolveChatBubbleColorSlot({
+                              explicitSlot: m.senderColorSlot,
+                              senderAccountId: m.senderAccountId,
+                              session: snapshot?.activeSession,
+                            });
+                            const bubbleColors = getChatBubbleColors(
+                              themeState.mode,
+                              colorSlot
+                            );
+                            const bubbleStyle = {
+                              '--chat-bubble-bg': bubbleColors.bg,
+                              '--chat-bubble-border': bubbleColors.border,
+                              '--chat-bubble-text': bubbleColors.text,
+                              '--chat-bubble-accent': bubbleColors.senderAccent,
+                            } as React.CSSProperties;
                             return (
                               <div
                                 key={m.messageId}
                                 data-message-id={m.messageId}
                                 data-incoming={isMine ? 'false' : 'true'}
-                                className={`chat-bubble ${
+                                data-sender-color={String(colorSlot)}
+                                style={bubbleStyle}
+                                className={`chat-bubble chat-color-coded ${
                                   isMine ? 'chat-mine' : 'chat-theirs'
                                 }`}
                               >
-                                {!isMine && (
-                                  <div className="chat-meta">
-                                    <strong>{m.senderDisplayName}</strong>
-                                  </div>
-                                )}
+                                <div className="chat-meta">
+                                  <span
+                                    className="chat-sender-dot"
+                                    style={{ backgroundColor: bubbleColors.dot }}
+                                    aria-hidden="true"
+                                  />
+                                  <strong style={{ color: bubbleColors.senderAccent }}>
+                                    {isMine ? 'You' : m.senderDisplayName}
+                                  </strong>
+                                </div>
                                 {m.text && (
                                   <div className="chat-text">{m.text}</div>
                                 )}
@@ -4235,6 +4298,16 @@ export function App(): React.ReactElement {
                       <strong>Start Sharing</strong>.
                     </p>
                   </div>
+                ) : isHostInActiveSession && snapshot.activeSession ? (
+                  <div
+                    className="subcard"
+                    data-testid="incoming-additional-viewer-notice"
+                  >
+                    <p className="muted">
+                      This viewer will join your active session using your
+                      current sharing settings.
+                    </p>
+                  </div>
                 ) : (
                   <div className="toggle-bar">
                     <label
@@ -4321,7 +4394,9 @@ export function App(): React.ReactElement {
                   </div>
                 )}
 
-                {!isReverseInvite && preAcceptMedia.screenVideo && (
+                {!isReverseInvite &&
+                  !(isHostInActiveSession && snapshot.activeSession) &&
+                  preAcceptMedia.screenVideo && (
                   <div className="field-row" style={{ marginTop: '10px' }}>
                     <label
                       htmlFor="pre-accept-screen-source-select"

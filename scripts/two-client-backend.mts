@@ -139,6 +139,7 @@ export interface LocalTwoClientBackend {
  */
 export async function startLocalTwoClientBackend(options?: {
   port?: number;
+  onLog?: (line: string) => void;
 }): Promise<LocalTwoClientBackend> {
   let clockOffsetMs = 0;
   let networkDown = false;
@@ -232,6 +233,43 @@ export async function startLocalTwoClientBackend(options?: {
       res.writeHead(workerRes.status, outHeaders);
       const buf = Buffer.from(await workerRes.arrayBuffer());
       res.end(buf);
+
+      if (options?.onLog) {
+        const isHighSignalRoute =
+          reqUrl.pathname.startsWith('/invites') ||
+          reqUrl.pathname === '/sessions/signal' ||
+          reqUrl.pathname === '/sessions/disconnect' ||
+          reqUrl.pathname === '/devices/register' ||
+          workerRes.status >= 400;
+        if (isHighSignalRoute) {
+          let detail = '';
+          if (reqUrl.pathname === '/sessions/signal' && rawBody.length > 0) {
+            try {
+              const parsed = JSON.parse(rawBody.toString('utf8')) as {
+                signalType?: string;
+                targetAccountId?: string;
+                payload?: { type?: string };
+              };
+              detail = ` type=${parsed.payload?.type ?? parsed.signalType ?? '?'} target=${parsed.targetAccountId ?? 'default'}`;
+            } catch {
+              // Ignore parse failure
+            }
+          } else if (workerRes.status >= 400 && buf.length > 0) {
+            try {
+              const errJson = JSON.parse(buf.toString('utf8')) as {
+                error?: string;
+                message?: string;
+              };
+              detail = ` error=${errJson.error ?? 'ERR'} msg=${errJson.message ?? ''}`;
+            } catch {
+              // Ignore
+            }
+          }
+          options.onLog(
+            `${req.method ?? 'GET'} ${reqUrl.pathname} -> ${workerRes.status}${detail}`
+          );
+        }
+      }
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(

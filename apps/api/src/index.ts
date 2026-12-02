@@ -858,6 +858,7 @@ export function createApiWorker(deps?: ApiWorkerDependencies): ExportedHandler<E
           sessionId?: string;
           friendCode?: string;
           signalType?: string;
+          targetAccountId?: string;
           payload?: unknown;
         };
         const res = await coordinator.fetch(
@@ -871,6 +872,7 @@ export function createApiWorker(deps?: ApiWorkerDependencies): ExportedHandler<E
                 sessionId: body.sessionId,
                 friendCode: body.friendCode,
                 signalType: body.signalType,
+                targetAccountId: body.targetAccountId,
                 payload: body.payload,
               }),
             }

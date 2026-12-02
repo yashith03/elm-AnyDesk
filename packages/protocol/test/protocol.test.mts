@@ -4,13 +4,19 @@ import {
   DEFAULT_HOST_MEDIA_SELECTION,
   DEFAULT_LIVENESS_CONFIG,
   generateRandomFriendCode,
+  getParticipantColorSlot,
+  getSessionViewers,
   isValidFriendCode,
+  MAX_SESSION_VIEWERS,
   normalizeFriendCode,
   PILOT_NETWORK_POLICY,
   PROTOCOL_VERSION,
+  REQUIRED_API_CAPABILITIES,
   sanitizeHostMediaSelection,
   STUN_ICE_SERVERS,
   validateStunOnlyIceServers,
+  VIEWER_COLOR_SLOTS,
+  type ApprovedSessionSummary,
 } from '../src/index.ts';
 
 test('Protocol version, Friend Code generation/validation, and audio-off defaults', () => {
@@ -54,4 +60,51 @@ test('STUN-only zero-bill pilot policy rejects TURN relays and disables auto-upg
     'turn:turn.example.com:3478?transport=udp',
     'turns:turn.example.com:5349',
   ]);
+});
+
+test('Multi-viewer session constants, viewer normalization, and deterministic color slots', () => {
+  assert.equal(MAX_SESSION_VIEWERS, 4);
+  assert.deepEqual(VIEWER_COLOR_SLOTS, [1, 2, 3, 4]);
+  assert.ok(REQUIRED_API_CAPABILITIES.includes('multi_viewer_sessions'));
+
+  const legacySession: ApprovedSessionSummary = {
+    sessionId: 'sess-legacy',
+    inviteId: 'inv-1',
+    hostAccountId: 'host-1',
+    hostFriendCode: 'ELM-AAAA-BBBB',
+    hostDisplayName: 'Host',
+    guestAccountId: 'guest-1',
+    guestFriendCode: 'ELM-CCCC-DDDD',
+    guestDisplayName: 'Guest 1',
+    hostMediaSelection: DEFAULT_HOST_MEDIA_SELECTION,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+  assert.equal(getSessionViewers(legacySession).length, 1);
+  assert.equal(getParticipantColorSlot(legacySession, 'host-1'), 0);
+  assert.equal(getParticipantColorSlot(legacySession, 'guest-1'), 1);
+
+  const multiSession: ApprovedSessionSummary = {
+    ...legacySession,
+    maxViewers: MAX_SESSION_VIEWERS,
+    viewers: [
+      {
+        accountId: 'guest-1',
+        friendCode: 'ELM-CCCC-DDDD',
+        displayName: 'Guest 1',
+        colorSlot: 1,
+        joinedAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        accountId: 'guest-2',
+        friendCode: 'ELM-EEEE-FFFF',
+        displayName: 'Guest 2',
+        colorSlot: 3,
+        joinedAt: '2026-01-01T00:01:00.000Z',
+      },
+    ],
+  };
+  assert.equal(getSessionViewers(multiSession).length, 2);
+  assert.equal(getParticipantColorSlot(multiSession, 'host-1'), 0);
+  assert.equal(getParticipantColorSlot(multiSession, 'guest-1'), 1);
+  assert.equal(getParticipantColorSlot(multiSession, 'guest-2'), 3);
 });

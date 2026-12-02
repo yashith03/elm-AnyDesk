@@ -18,6 +18,7 @@ import type {
   SessionLifecycleState,
   SessionTeardownReceipt,
   SessionTerminationReason,
+  SessionViewerSummary,
   WebRtcSignalEnvelope,
   WebRtcSignalPayload,
 } from '@elm/protocol';
@@ -159,6 +160,10 @@ export interface HostOverlayUiState {
   readonly peerMicActive?: boolean;
   readonly peerMicMutedLocally?: boolean;
   readonly peerMicRequestPending?: boolean;
+  readonly peerMicAccessGranted?: boolean;
+  readonly activeSpeakingViewerIds?: readonly string[];
+  readonly viewers?: readonly SessionViewerSummary[];
+  readonly pendingIncomingInviteCount?: number;
   readonly isStartingShare: boolean;
   readonly isStartingMic: boolean;
   readonly isStartingDeviceSound: boolean;
@@ -371,6 +376,7 @@ export interface ElmDesktopBridge {
   sendSessionSignal: (params: {
     sessionId: string;
     senderAccountId?: string;
+    targetAccountId?: string;
     payload: WebRtcSignalPayload;
   }) => Promise<
     ApiActionResult<{

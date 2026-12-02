@@ -129,6 +129,10 @@ let hostOverlayState: HostOverlayUiState = {
   peerMicActive: false,
   peerMicMutedLocally: false,
   peerMicRequestPending: false,
+  peerMicAccessGranted: false,
+  activeSpeakingViewerIds: [],
+  viewers: [],
+  pendingIncomingInviteCount: 0,
   isStartingShare: false,
   isStartingMic: false,
   isStartingDeviceSound: false,
@@ -446,6 +450,17 @@ function attachWindowSecurityGuards(win: BrowserWindow): void {
   win.webContents.on('will-navigate', (event) => {
     event.preventDefault();
   });
+  if (!app.isPackaged && process.env.ELM_DEBUG_LOGS === '1') {
+    win.webContents.on('console-message', (_event, level, message) => {
+      const levelTag = level >= 3 ? 'ERR' : level === 2 ? 'WARN' : 'LOG';
+      const safe = String(message)
+        .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+        .replace(/"deviceSecret"\s*:\s*"[^"]*"/gi, '"deviceSecret":"[REDACTED]"')
+        .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
+        .replace(/\r?\n/g, ' ');
+      process.stdout.write(`[renderer:${levelTag}] ${safe}\n`);
+    });
+  }
 }
 
 async function createMainWindow(): Promise<BrowserWindow> {
@@ -477,6 +492,27 @@ async function createMainWindow(): Promise<BrowserWindow> {
       side === 'left'
         ? workArea.x + margin
         : workArea.x + margin + width + gap;
+    customBounds = { x, y, width, height };
+  } else if (
+    side === 'left-third' ||
+    side === 'center-third' ||
+    side === 'right-third'
+  ) {
+    const margin = 10;
+    const gap = 10;
+    const width = Math.max(
+      420,
+      Math.floor((workArea.width - margin * 2 - gap * 2) / 3)
+    );
+    const height = Math.max(
+      480,
+      Math.min(840, workArea.height - margin * 2)
+    );
+    const y =
+      workArea.y + Math.max(margin, Math.floor((workArea.height - height) / 2));
+    const colIndex =
+      side === 'left-third' ? 0 : side === 'center-third' ? 1 : 2;
+    const x = workArea.x + margin + colIndex * (width + gap);
     customBounds = { x, y, width, height };
   } else if (typeof process.env.ELM_WINDOW_BOUNDS === 'string') {
     const parts = process.env.ELM_WINDOW_BOUNDS.split(',').map((n) => Number(n.trim()));
@@ -1358,6 +1394,7 @@ function registerIpcHandlers(): void {
       params: {
         sessionId: string;
         senderAccountId?: string;
+        targetAccountId?: string;
         payload: WebRtcSignalPayload;
       }
     ) => {

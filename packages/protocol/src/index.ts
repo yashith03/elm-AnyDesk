@@ -7,6 +7,17 @@
 export const PROTOCOL_VERSION = '0.5.0-phase5' as const;
 
 /**
+ * Maximum concurrent viewers permitted in a single Host screen-sharing session.
+ * Slot 0 is reserved for the Host; slots 1..4 are assigned to active Viewers.
+ */
+export const MAX_SESSION_VIEWERS = 4 as const;
+export type ViewerColorSlot = 1 | 2 | 3 | 4;
+export type ParticipantColorSlot = 0 | ViewerColorSlot;
+export const VIEWER_COLOR_SLOTS: readonly ViewerColorSlot[] = Object.freeze([
+  1, 2, 3, 4,
+] as const);
+
+/**
  * Default liveness heartbeat configuration.
  * A liveness threshold detects abrupt peer/network loss when a close event cannot arrive;
  * it is NEVER a time limit on a healthy connected session.
@@ -208,6 +219,8 @@ export type ProtocolErrorCode =
   | 'DUPLICATE_PENDING_INVITE'
   | 'OUTGOING_INVITE_ALREADY_PENDING'
   | 'USER_ALREADY_IN_ACTIVE_SESSION'
+  | 'SESSION_VIEWER_LIMIT_REACHED'
+  | 'CANNOT_JOIN_VIEWER_SESSION'
   | 'INVITE_NOT_FOUND'
   | 'INVITE_ALREADY_RESOLVED'
   | 'INVITE_EXPIRED'
@@ -386,6 +399,7 @@ export interface EphemeralChatMessage {
   readonly sessionId: string;
   readonly senderAccountId: string;
   readonly senderDisplayName: string;
+  readonly senderColorSlot?: ParticipantColorSlot;
   readonly text: string;
   readonly sentAt: string;
 }
@@ -415,6 +429,14 @@ export interface InviteSummary {
   readonly resolvedAt: string | null;
 }
 
+export interface SessionViewerSummary {
+  readonly accountId: string;
+  readonly friendCode: string;
+  readonly displayName: string;
+  readonly colorSlot: ViewerColorSlot;
+  readonly joinedAt: string;
+}
+
 export interface ApprovedSessionSummary {
   readonly sessionId: string;
   readonly inviteId: string;
@@ -424,8 +446,50 @@ export interface ApprovedSessionSummary {
   readonly guestAccountId: string;
   readonly guestFriendCode: string;
   readonly guestDisplayName: string;
+  readonly viewers?: readonly SessionViewerSummary[];
+  readonly maxViewers?: number;
   readonly hostMediaSelection: HostMediaSelection;
   readonly createdAt: string;
+}
+
+/**
+ * Returns the normalized list of active viewers for a session.
+ * Falls back to the legacy single-guest fields when `viewers` is absent.
+ */
+export function getSessionViewers(
+  session: ApprovedSessionSummary | null | undefined
+): readonly SessionViewerSummary[] {
+  if (!session) return [];
+  if (Array.isArray(session.viewers) && session.viewers.length > 0) {
+    return session.viewers;
+  }
+  if (session.guestAccountId) {
+    return [
+      {
+        accountId: session.guestAccountId,
+        friendCode: session.guestFriendCode,
+        displayName: session.guestDisplayName,
+        colorSlot: 1,
+        joinedAt: session.createdAt,
+      },
+    ];
+  }
+  return [];
+}
+
+/**
+ * Resolves the deterministic color slot (0 = Host, 1..4 = Viewer) for a participant.
+ */
+export function getParticipantColorSlot(
+  session: ApprovedSessionSummary | null | undefined,
+  accountId: string
+): ParticipantColorSlot {
+  if (!session) return 1;
+  if (accountId === session.hostAccountId) return 0;
+  const viewers = getSessionViewers(session);
+  const found = viewers.find((v) => v.accountId === accountId);
+  if (found) return found.colorSlot;
+  return 1;
 }
 
 export interface PresenceStateSnapshot {
@@ -457,6 +521,18 @@ export type CoordinatorServerEvent =
   | {
       readonly type: 'session:approved';
       readonly session: ApprovedSessionSummary;
+    }
+  | {
+      readonly type: 'session:viewer-joined';
+      readonly session: ApprovedSessionSummary;
+      readonly viewer: SessionViewerSummary;
+    }
+  | {
+      readonly type: 'session:viewer-left';
+      readonly session: ApprovedSessionSummary;
+      readonly viewerAccountId: string;
+      readonly reason: SessionTerminationReason;
+      readonly subReason?: string;
     }
   | {
       readonly type: 'session:signal';
@@ -504,6 +580,7 @@ export const REQUIRED_API_CAPABILITIES = Object.freeze([
   'invite_cancel',
   'session_heartbeat',
   'mutation_snapshots',
+  'multi_viewer_sessions',
 ] as const);
 
 export type ApiCapability = (typeof REQUIRED_API_CAPABILITIES)[number];
