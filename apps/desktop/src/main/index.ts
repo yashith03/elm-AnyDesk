@@ -15,10 +15,12 @@ import path from 'node:path';
 import {
   DEFAULT_HOST_MEDIA_SELECTION,
   PROTOCOL_VERSION,
+  type CoordinatorServerEvent,
   type HostMediaSelection,
   type InviteIntent,
   type MediaSourceKind,
   type SessionTerminationReason,
+  type WebRtcSignalEnvelope,
   type WebRtcSignalPayload,
 } from '@elm/protocol';
 import type {
@@ -483,10 +485,24 @@ function broadcastPresenceStatus(status: PresenceRuntimeStatus): void {
   }
 }
 
+function broadcastSessionSignal(envelope: WebRtcSignalEnvelope): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('elm:session-signal', envelope);
+  }
+}
+
+function broadcastSessionEvent(event: CoordinatorServerEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('elm:session-event', event);
+  }
+}
+
 function getAuthController(): DesktopAuthAndInviteController {
   if (!authInviteController) {
     authInviteController = new DesktopAuthAndInviteController(undefined, {
       onPresenceStatusChanged: broadcastPresenceStatus,
+      onSessionSignalReceived: broadcastSessionSignal,
+      onSessionEventReceived: broadcastSessionEvent,
     });
   }
   return authInviteController;

@@ -4,6 +4,7 @@ import type {
   ApprovedSessionSummary,
   BackendCompatibilityStatus,
   ChatDeliveryStatus,
+  CoordinatorServerEvent,
   DevicePresenceConnectionState,
   DeviceRegistrationStatus,
   EphemeralChatMessage,
@@ -216,6 +217,7 @@ export interface DeviceSetupState {
 export interface PresenceRuntimeStatus {
   readonly connectionState: DevicePresenceConnectionState;
   readonly serverConfirmedOnline: boolean;
+  readonly wsConnected?: boolean;
   readonly lastConfirmedAt: string | null;
   readonly consecutiveFailures: number;
   readonly snapshot: PresenceStateSnapshot | null;
@@ -405,6 +407,12 @@ export interface ElmDesktopBridge {
       signals: readonly WebRtcSignalEnvelope[];
     }>
   >;
+  onSessionSignalReceived: (
+    listener: (envelope: WebRtcSignalEnvelope) => void
+  ) => () => void;
+  onSessionEventReceived: (
+    listener: (event: CoordinatorServerEvent) => void
+  ) => () => void;
   getVolatileSessionUiState: () => Promise<VolatileSessionUiState>;
   syncVolatileSessionUiState: (
     patch: Partial<VolatileSessionUiState>

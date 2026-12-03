@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import type {
+  CoordinatorServerEvent,
   HostMediaSelection,
   InviteIntent,
   MediaSourceKind,
   SessionTerminationReason,
+  WebRtcSignalEnvelope,
   WebRtcSignalPayload,
 } from '@elm/protocol';
 import type {
@@ -155,6 +157,34 @@ const bridge: ElmDesktopBridge = Object.freeze({
     receiverAccountId?: string;
     afterSeq: number;
   }) => ipcRenderer.invoke('elm:sessions-poll-signals', params),
+  onSessionSignalReceived: (
+    listener: (envelope: WebRtcSignalEnvelope) => void
+  ): (() => void) => {
+    const wrapped = (
+      _event: IpcRendererEvent,
+      envelope: WebRtcSignalEnvelope
+    ) => {
+      listener(envelope);
+    };
+    ipcRenderer.on('elm:session-signal', wrapped);
+    return () => {
+      ipcRenderer.removeListener('elm:session-signal', wrapped);
+    };
+  },
+  onSessionEventReceived: (
+    listener: (event: CoordinatorServerEvent) => void
+  ): (() => void) => {
+    const wrapped = (
+      _event: IpcRendererEvent,
+      serverEvent: CoordinatorServerEvent
+    ) => {
+      listener(serverEvent);
+    };
+    ipcRenderer.on('elm:session-event', wrapped);
+    return () => {
+      ipcRenderer.removeListener('elm:session-event', wrapped);
+    };
+  },
   getVolatileSessionUiState: (): Promise<VolatileSessionUiState> =>
     ipcRenderer.invoke('elm:volatile-ui-get'),
   syncVolatileSessionUiState: (

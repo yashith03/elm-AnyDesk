@@ -10,6 +10,7 @@ import {
   VIEWER_COLOR_SLOTS,
   type AccountProfile,
   type ApprovedSessionSummary,
+  type CoordinatorClientEvent,
   type CoordinatorServerEvent,
   type HostMediaSelection,
   type InviteIntent,
@@ -198,12 +199,35 @@ function errorResponse(
  * SQLite-backed Durable Object coordinating authenticated presence, incoming/outgoing
  * Friend Code invites, and 1:1 session approval enforcement.
  */
+const REGISTER_RATE_LIMIT_MAX_REQUESTS = 25;
+const REGISTER_RATE_LIMIT_WINDOW_MS = 60_000;
+const INVITE_RATE_LIMIT_MAX_REQUESTS = 20;
+const INVITE_RATE_LIMIT_WINDOW_MS = 60_000;
+const SIGNAL_RATE_LIMIT_MAX_REQUESTS = 180;
+const SIGNAL_RATE_LIMIT_WINDOW_MS = 60_000;
+const PRESENCE_PRUNE_THROTTLE_MS = 5_000;
+const DO_CLEANUP_ALARM_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const RESOLVED_INVITE_RETENTION_MS = 24 * 60 * 60 * 1000;
+const TERMINATED_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const ORPHAN_SIGNAL_RETENTION_MS = 60 * 60 * 1000;
+const MAX_WS_SOCKETS_PER_ACCOUNT = 4;
+
+interface WsConnectionAttachment {
+  readonly account: AccountProfile;
+  readonly connectedAtMs: number;
+}
+
 export class SignalingCoordinator implements DurableObject {
   private readonly state: DurableObjectState;
-  private readonly socketsByAccount = new Map<string, Set<WebSocket>>();
+  private readonly legacySocketsByAccount = new Map<string, Set<WebSocket>>();
+  private readonly socketAccountsFallback = new WeakMap<WebSocket, AccountProfile>();
   private readonly lookupRateWindows = new Map<string, number[]>();
+  private readonly registerRateWindows = new Map<string, number[]>();
+  private readonly inviteRateWindows = new Map<string, number[]>();
+  private readonly signalRateWindows = new Map<string, number[]>();
   private readonly now: () => number;
   private schemaInitialized = false;
+  private lastPresencePruneMs = 0;
 
   constructor(
     state: DurableObjectState,
@@ -308,6 +332,18 @@ export class SignalingCoordinator implements DurableObject {
       }
     }
 
+    // Create secondary indexes AFTER column upgrades so legacy DOs upgrade cleanly
+    sql.exec(`
+      CREATE INDEX IF NOT EXISTS idx_invites_status_expires
+        ON invites(status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_invites_target_status
+        ON invites(target_account_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_invites_requester_status
+        ON invites(requester_account_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_session_signals_session_seq
+        ON session_signals(session_id, seq);
+    `);
+
     // Backfill pre-existing 1:1 active_sessions rows into active_session_viewers
     // so live Worker upgrades preserve Viewer 1 in slot 1 without overwriting
     // sessions that already have viewer rows.
@@ -339,6 +375,84 @@ export class SignalingCoordinator implements DurableObject {
     `);
 
     this.schemaInitialized = true;
+    if (
+      typeof this.state.setWebSocketAutoResponse === 'function' &&
+      typeof WebSocketRequestResponsePair === 'function'
+    ) {
+      try {
+        this.state.setWebSocketAutoResponse(
+          new WebSocketRequestResponsePair('ping', 'pong')
+        );
+      } catch {
+        // Ignore if test double omits WebSocketRequestResponsePair runtime
+      }
+    }
+    void this.ensureCleanupAlarmScheduled();
+  }
+
+  private async ensureCleanupAlarmScheduled(): Promise<void> {
+    try {
+      const storage = this.state.storage as DurableObjectStorage & {
+        getAlarm?: () => Promise<number | null>;
+        setAlarm?: (scheduledTime: number | Date) => Promise<void>;
+      };
+      if (
+        typeof storage?.getAlarm !== 'function' ||
+        typeof storage?.setAlarm !== 'function'
+      ) {
+        return;
+      }
+      const existing = await storage.getAlarm();
+      if (existing === null) {
+        await storage.setAlarm(this.now() + DO_CLEANUP_ALARM_INTERVAL_MS);
+      }
+    } catch {
+      // Ignore alarm scheduling failures in restricted/mock environments
+    }
+  }
+
+  /**
+   * Daily Durable Object Alarm to prune old resolved invites (>24h), old
+   * terminated sessions (>7d), and orphaned signals (>1h). Never deletes active
+   * sessions, active viewers, or pending invites.
+   */
+  public async alarm(): Promise<void> {
+    this.ensureSchema();
+    const sql = this.state.storage.sql;
+    const nowMs = this.now();
+    const inviteCutoffIso = new Date(nowMs - RESOLVED_INVITE_RETENTION_MS).toISOString();
+    const termCutoffIso = new Date(nowMs - TERMINATED_SESSION_RETENTION_MS).toISOString();
+    const signalCutoffIso = new Date(nowMs - ORPHAN_SIGNAL_RETENTION_MS).toISOString();
+
+    sql.exec(
+      `DELETE FROM invites
+       WHERE status IN ('accepted', 'declined', 'cancelled', 'expired')
+         AND resolved_at IS NOT NULL
+         AND resolved_at < ?`,
+      inviteCutoffIso
+    );
+    sql.exec(
+      `DELETE FROM terminated_sessions
+       WHERE terminated_at < ?`,
+      termCutoffIso
+    );
+    sql.exec(
+      `DELETE FROM session_signals
+       WHERE created_at < ?
+         AND session_id NOT IN (SELECT session_id FROM active_sessions)`,
+      signalCutoffIso
+    );
+
+    try {
+      const storage = this.state.storage as DurableObjectStorage & {
+        setAlarm?: (scheduledTime: number | Date) => Promise<void>;
+      };
+      if (typeof storage?.setAlarm === 'function') {
+        await storage.setAlarm(nowMs + DO_CLEANUP_ALARM_INTERVAL_MS);
+      }
+    } catch {
+      // Ignore alarm re-arm failure
+    }
   }
 
   private isAccountOnline(
@@ -379,28 +493,48 @@ export class SignalingCoordinator implements DurableObject {
     );
   }
 
-  private checkLookupRateLimit(
-    callerAccountId: string,
+  private checkSlidingWindowRateLimit(
+    windows: Map<string, number[]>,
+    key: string,
+    maxRequests: number,
+    windowMs: number,
     nowMs: number = this.now()
   ): { readonly allowed: boolean; readonly retryAfterSec: number } {
-    const cutoff = nowMs - PRESENCE_LOOKUP_RATE_LIMIT_WINDOW_MS;
-    const prev = this.lookupRateWindows.get(callerAccountId) ?? [];
+    const cutoff = nowMs - windowMs;
+    if (windows.size > 500) {
+      for (const [k, tsList] of windows.entries()) {
+        if (tsList.length === 0 || tsList[tsList.length - 1] <= cutoff) {
+          windows.delete(k);
+        }
+      }
+    }
+    const prev = windows.get(key) ?? [];
     const recent = prev.filter((ts) => ts > cutoff);
-    if (recent.length >= PRESENCE_LOOKUP_RATE_LIMIT_MAX_REQUESTS) {
+    if (recent.length >= maxRequests) {
       const oldestMs = recent[0] ?? nowMs;
-      const retryAfterMs = Math.max(
-        1000,
-        oldestMs + PRESENCE_LOOKUP_RATE_LIMIT_WINDOW_MS - nowMs
-      );
-      this.lookupRateWindows.set(callerAccountId, recent);
+      const retryAfterMs = Math.max(1000, oldestMs + windowMs - nowMs);
+      windows.set(key, recent);
       return {
         allowed: false,
         retryAfterSec: Math.ceil(retryAfterMs / 1000),
       };
     }
     recent.push(nowMs);
-    this.lookupRateWindows.set(callerAccountId, recent);
+    windows.set(key, recent);
     return { allowed: true, retryAfterSec: 0 };
+  }
+
+  private checkLookupRateLimit(
+    callerAccountId: string,
+    nowMs: number = this.now()
+  ): { readonly allowed: boolean; readonly retryAfterSec: number } {
+    return this.checkSlidingWindowRateLimit(
+      this.lookupRateWindows,
+      callerAccountId,
+      PRESENCE_LOOKUP_RATE_LIMIT_MAX_REQUESTS,
+      PRESENCE_LOOKUP_RATE_LIMIT_WINDOW_MS,
+      nowMs
+    );
   }
 
   private pruneStalePresences(nowMs: number = this.now()): void {
@@ -425,7 +559,14 @@ export class SignalingCoordinator implements DurableObject {
 
   private expireStaleInvites(nowMs: number = this.now()): void {
     this.ensureSchema();
-    this.pruneStalePresences(nowMs);
+    if (
+      this.lastPresencePruneMs === 0 ||
+      nowMs < this.lastPresencePruneMs ||
+      nowMs - this.lastPresencePruneMs >= PRESENCE_PRUNE_THROTTLE_MS
+    ) {
+      this.lastPresencePruneMs = nowMs;
+      this.pruneStalePresences(nowMs);
+    }
     const sql = this.state.storage.sql;
     const nowIso = new Date(nowMs).toISOString();
     const pendingRows = sql
@@ -557,8 +698,13 @@ export class SignalingCoordinator implements DurableObject {
     return null;
   }
 
-  private getPendingIncomingInvites(accountId: string): InviteSummary[] {
-    this.expireStaleInvites();
+  private getPendingIncomingInvites(
+    accountId: string,
+    options?: { readonly skipExpiryCheck?: boolean }
+  ): InviteSummary[] {
+    if (!options?.skipExpiryCheck) {
+      this.expireStaleInvites();
+    }
     return this.state.storage.sql
       .exec<InviteRow>(
         `SELECT * FROM invites
@@ -570,8 +716,13 @@ export class SignalingCoordinator implements DurableObject {
       .map(mapInviteRow);
   }
 
-  private getPendingOutgoingInvite(accountId: string): InviteSummary | null {
-    this.expireStaleInvites();
+  private getPendingOutgoingInvite(
+    accountId: string,
+    options?: { readonly skipExpiryCheck?: boolean }
+  ): InviteSummary | null {
+    if (!options?.skipExpiryCheck) {
+      this.expireStaleInvites();
+    }
     const rows = this.state.storage.sql
       .exec<InviteRow>(
         `SELECT * FROM invites
@@ -603,12 +754,16 @@ export class SignalingCoordinator implements DurableObject {
   private buildPresenceSnapshot(account: AccountProfile): PresenceStateSnapshot {
     this.ensureSchema();
     this.expireStaleInvites();
-    const outgoingInvite = this.getPendingOutgoingInvite(account.accountId);
+    const outgoingInvite = this.getPendingOutgoingInvite(account.accountId, {
+      skipExpiryCheck: true,
+    });
     const activeSession = this.getActiveSessionForAccount(account.accountId);
     return {
       online: this.isAccountOnline(account.accountId),
       account,
-      incomingInvites: this.getPendingIncomingInvites(account.accountId),
+      incomingInvites: this.getPendingIncomingInvites(account.accountId, {
+        skipExpiryCheck: true,
+      }),
       outgoingInvite,
       recentExpiredOutgoingInvite:
         !outgoingInvite && !activeSession
@@ -618,12 +773,39 @@ export class SignalingCoordinator implements DurableObject {
     };
   }
 
+  private getAccountWebSockets(accountId: string): WebSocket[] {
+    if (typeof this.state.getWebSockets === 'function') {
+      return this.state.getWebSockets(`acct:${accountId}`);
+    }
+    return Array.from(this.legacySocketsByAccount.get(accountId) ?? []);
+  }
+
+  private getSocketAccount(ws: WebSocket): AccountProfile | null {
+    const withAttachment = ws as WebSocket & {
+      deserializeAttachment?: () => unknown;
+    };
+    if (typeof withAttachment.deserializeAttachment === 'function') {
+      try {
+        const attachment = withAttachment.deserializeAttachment() as
+          | Partial<WsConnectionAttachment>
+          | null
+          | undefined;
+        if (attachment?.account?.accountId) {
+          return attachment.account;
+        }
+      } catch {
+        // Ignore attachment deserialization errors and fall back
+      }
+    }
+    return this.socketAccountsFallback.get(ws) ?? null;
+  }
+
   private sendEventToAccount(
     accountId: string,
     event: CoordinatorServerEvent
   ): void {
-    const sockets = this.socketsByAccount.get(accountId);
-    if (!sockets || sockets.size === 0) return;
+    const sockets = this.getAccountWebSockets(accountId);
+    if (sockets.length === 0) return;
     const payload = JSON.stringify(event);
     for (const ws of sockets) {
       try {
@@ -1198,6 +1380,87 @@ export class SignalingCoordinator implements DurableObject {
     return envelope;
   }
 
+  private recordSessionHeartbeatForCaller(
+    caller: AccountProfile,
+    sessionId?: string,
+    timestampIso?: string
+  ):
+    | { ok: true; sessionId: string; role: 'host' | 'guest'; heartbeatAt: string }
+    | { ok: false; status: number; code: ProtocolErrorCode; message: string } {
+    const gate = this.evaluateSignalingGate(caller.accountId, sessionId);
+    if (!gate.allowed) {
+      return {
+        ok: false,
+        status: gate.status,
+        code: gate.code,
+        message: gate.message,
+      };
+    }
+
+    const sql = this.state.storage.sql;
+    const nowIso = timestampIso || new Date(this.now()).toISOString();
+    const isHost = caller.accountId === gate.session.hostAccountId;
+    this.refreshExistingPresence(caller);
+
+    if (isHost) {
+      sql.exec(
+        `UPDATE active_sessions SET last_host_heartbeat_at = ? WHERE session_id = ?`,
+        nowIso,
+        gate.session.sessionId
+      );
+    } else {
+      sql.exec(
+        `UPDATE active_session_viewers
+         SET last_heartbeat_at = ?
+         WHERE session_id = ? AND viewer_account_id = ?`,
+        nowIso,
+        gate.session.sessionId,
+        caller.accountId
+      );
+      sql.exec(
+        `UPDATE active_sessions SET last_guest_heartbeat_at = ? WHERE session_id = ?`,
+        nowIso,
+        gate.session.sessionId
+      );
+    }
+
+    return {
+      ok: true,
+      sessionId: gate.session.sessionId,
+      role: isHost ? 'host' : 'guest',
+      heartbeatAt: nowIso,
+    };
+  }
+
+  private querySessionSignals(
+    sessionId: string,
+    targetAccountId: string,
+    afterSeq: number
+  ): WebRtcSignalEnvelope[] {
+    const rows = this.state.storage.sql
+      .exec<SessionSignalRow>(
+        `SELECT * FROM session_signals
+         WHERE session_id = ?
+           AND target_account_id = ?
+           AND seq > ?
+         ORDER BY seq ASC`,
+        sessionId,
+        targetAccountId,
+        afterSeq
+      )
+      .toArray();
+
+    return rows.map((row) => ({
+      seq: row.seq,
+      signalId: row.signal_id,
+      sessionId: row.session_id,
+      senderAccountId: row.sender_account_id,
+      targetAccountId: row.target_account_id,
+      payload: JSON.parse(row.payload_json) as WebRtcSignalPayload,
+      createdAt: row.created_at,
+    }));
+  }
+
   private handleWebSocketUpgrade(
     request: Request,
     account: AccountProfile
@@ -1210,14 +1473,59 @@ export class SignalingCoordinator implements DurableObject {
     const clientSocket = pair[0];
     const serverSocket = pair[1];
 
-    serverSocket.accept();
-
-    let accountSockets = this.socketsByAccount.get(account.accountId);
-    if (!accountSockets) {
-      accountSockets = new Set<WebSocket>();
-      this.socketsByAccount.set(account.accountId, accountSockets);
+    // Cap concurrent sockets per account so reconnect loops cannot leak sockets
+    const existing = this.getAccountWebSockets(account.accountId);
+    if (existing.length >= MAX_WS_SOCKETS_PER_ACCOUNT) {
+      const oldest = existing[0];
+      if (oldest) {
+        try {
+          oldest.close(1008, 'Replaced by newer connection');
+        } catch {
+          // Ignore already-closed socket
+        }
+      }
     }
-    accountSockets.add(serverSocket);
+
+    this.socketAccountsFallback.set(serverSocket, account);
+    const withAttachment = serverSocket as WebSocket & {
+      serializeAttachment?: (attachment: unknown) => void;
+    };
+    if (typeof withAttachment.serializeAttachment === 'function') {
+      withAttachment.serializeAttachment({
+        account,
+        connectedAtMs: this.now(),
+      } satisfies WsConnectionAttachment);
+    }
+
+    if (typeof this.state.acceptWebSocket === 'function') {
+      this.state.acceptWebSocket(serverSocket, [`acct:${account.accountId}`]);
+    } else {
+      serverSocket.accept();
+      let accountSockets = this.legacySocketsByAccount.get(account.accountId);
+      if (!accountSockets) {
+        accountSockets = new Set<WebSocket>();
+        this.legacySocketsByAccount.set(account.accountId, accountSockets);
+      }
+      accountSockets.add(serverSocket);
+      serverSocket.addEventListener('message', (msgEvent) => {
+        void this.webSocketMessage(
+          serverSocket,
+          msgEvent.data as string | ArrayBuffer
+        );
+      });
+      serverSocket.addEventListener('close', (ev) => {
+        const closeEv = ev as { code?: number; reason?: string; wasClean?: boolean };
+        void this.webSocketClose(
+          serverSocket,
+          closeEv.code ?? 1000,
+          closeEv.reason ?? '',
+          closeEv.wasClean ?? true
+        );
+      });
+      serverSocket.addEventListener('error', (err) => {
+        void this.webSocketError(serverSocket, err);
+      });
+    }
 
     this.markAccountOnline(account);
 
@@ -1229,95 +1537,218 @@ export class SignalingCoordinator implements DurableObject {
       } satisfies CoordinatorServerEvent)
     );
 
-    serverSocket.addEventListener('message', (msgEvent) => {
-      try {
-        const text =
-          typeof msgEvent.data === 'string'
-            ? msgEvent.data
-            : new TextDecoder().decode(msgEvent.data as ArrayBuffer);
-        const parsed = JSON.parse(text) as {
-          type?: string;
-          sessionId?: string;
-          friendCode?: string;
-          targetAccountId?: string;
-          payload?: WebRtcSignalPayload;
-        };
+    return new Response(null, { status: 101, webSocket: clientSocket });
+  }
 
-        if (parsed.type === 'presence:ping') {
-          this.markAccountOnline(account);
-          serverSocket.send(
+  public async webSocketMessage(
+    ws: WebSocket,
+    message: string | ArrayBuffer
+  ): Promise<void> {
+    this.ensureSchema();
+    const account = this.getSocketAccount(ws);
+    if (!account) return;
+
+    try {
+      const text =
+        typeof message === 'string'
+          ? message
+          : new TextDecoder().decode(message);
+      if (text === 'ping') {
+        try {
+          ws.send('pong');
+        } catch {
+          // Ignore send error
+        }
+        return;
+      }
+      const parsed = JSON.parse(text) as Partial<CoordinatorClientEvent> & {
+        type?: string;
+        sessionId?: string;
+        friendCode?: string;
+        targetAccountId?: string;
+        afterSeq?: number;
+        timestampMs?: number;
+        lightweight?: boolean;
+        payload?: WebRtcSignalPayload;
+      };
+
+      if (parsed.type === 'presence:ping') {
+        this.markAccountOnline(account);
+        if (parsed.lightweight === true) {
+          ws.send(
+            JSON.stringify({
+              type: 'presence:pong',
+              serverTime: new Date(this.now()).toISOString(),
+            } satisfies CoordinatorServerEvent)
+          );
+        } else {
+          ws.send(
             JSON.stringify({
               type: 'presence:snapshot',
               snapshot: this.buildPresenceSnapshot(account),
             } satisfies CoordinatorServerEvent)
           );
+        }
+        return;
+      }
+
+      if (parsed.type === 'session:heartbeat') {
+        const timestampIso =
+          typeof parsed.timestampMs === 'number' &&
+          Number.isFinite(parsed.timestampMs)
+            ? new Date(parsed.timestampMs).toISOString()
+            : undefined;
+        const hb = this.recordSessionHeartbeatForCaller(
+          account,
+          parsed.sessionId,
+          timestampIso
+        );
+        if (!hb.ok) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: hb.code,
+              message: hb.message,
+            } satisfies CoordinatorServerEvent)
+          );
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            type: 'session:heartbeat-ack',
+            sessionId: hb.sessionId,
+            heartbeatAtMs: this.now(),
+          } satisfies CoordinatorServerEvent)
+        );
+        return;
+      }
+
+      if (parsed.type === 'session:sync') {
+        const check = this.evaluateSignalingGate(
+          account.accountId,
+          parsed.sessionId,
+          parsed.friendCode
+        );
+        if (!check.allowed) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: check.code,
+              message: check.message,
+            } satisfies CoordinatorServerEvent)
+          );
+          return;
+        }
+        const signals = this.querySessionSignals(
+          check.session.sessionId,
+          account.accountId,
+          Number(parsed.afterSeq ?? 0)
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'session:signals-batch',
+            sessionId: check.session.sessionId,
+            signals,
+          } satisfies CoordinatorServerEvent)
+        );
+        return;
+      }
+
+      // Enforce signaling gate and sliding-window rate limit on WebSocket signal messages
+      if (
+        parsed.type?.startsWith('webrtc:') ||
+        parsed.type?.startsWith('signal:') ||
+        parsed.type === 'session:signal'
+      ) {
+        const check = this.evaluateSignalingGate(
+          account.accountId,
+          parsed.sessionId,
+          parsed.friendCode
+        );
+        if (!check.allowed) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: check.code,
+              message: check.message,
+            } satisfies CoordinatorServerEvent)
+          );
           return;
         }
 
-        // Enforce signaling gate on WebSocket messages
-        if (
-          parsed.type?.startsWith('webrtc:') ||
-          parsed.type?.startsWith('signal:') ||
-          parsed.type === 'session:signal'
-        ) {
-          const check = this.evaluateSignalingGate(
-            account.accountId,
-            parsed.sessionId,
-            parsed.friendCode
+        const signalRate = this.checkSlidingWindowRateLimit(
+          this.signalRateWindows,
+          `${check.session.sessionId}:${account.accountId}`,
+          SIGNAL_RATE_LIMIT_MAX_REQUESTS,
+          SIGNAL_RATE_LIMIT_WINDOW_MS
+        );
+        if (!signalRate.allowed) {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'RATE_LIMITED',
+              message: 'Too many signaling messages in a short window. Slow down.',
+            } satisfies CoordinatorServerEvent)
           );
-          if (!check.allowed) {
-            serverSocket.send(
+          return;
+        }
+
+        if (parsed.payload && typeof parsed.payload.type === 'string') {
+          const delivered = this.recordAndDeliverSignal(
+            check.session,
+            account.accountId,
+            parsed.payload,
+            parsed.targetAccountId
+          );
+          if ('error' in delivered) {
+            ws.send(
               JSON.stringify({
                 type: 'error',
-                code: check.code,
-                message: check.message,
+                code: delivered.error,
+                message: delivered.message,
               } satisfies CoordinatorServerEvent)
             );
-            return;
-          }
-
-          if (parsed.payload && typeof parsed.payload.type === 'string') {
-            const delivered = this.recordAndDeliverSignal(
-              check.session,
-              account.accountId,
-              parsed.payload,
-              parsed.targetAccountId
-            );
-            if ('error' in delivered) {
-              serverSocket.send(
-                JSON.stringify({
-                  type: 'error',
-                  code: delivered.error,
-                  message: delivered.message,
-                } satisfies CoordinatorServerEvent)
-              );
-            }
-          }
-        }
-      } catch {
-        // Ignore malformed client frames
-      }
-    });
-
-    const cleanupSocket = () => {
-      const set = this.socketsByAccount.get(account.accountId);
-      if (set) {
-        set.delete(serverSocket);
-        if (set.size === 0) {
-          this.socketsByAccount.delete(account.accountId);
-          // Do not immediately tombstone an active session on transient WS disconnect;
-          // let the active-session presence grace window handle genuine loss.
-          if (this.getActiveSessionForAccount(account.accountId) === null) {
-            this.markAccountOffline(account.accountId, 'connection_lost');
           }
         }
       }
-    };
+    } catch {
+      // Ignore malformed client frames
+    }
+  }
 
-    serverSocket.addEventListener('close', cleanupSocket);
-    serverSocket.addEventListener('error', cleanupSocket);
+  public async webSocketClose(
+    ws: WebSocket,
+    _code: number,
+    _reason: string,
+    _wasClean: boolean
+  ): Promise<void> {
+    this.ensureSchema();
+    const account = this.getSocketAccount(ws);
+    if (!account) return;
 
-    return new Response(null, { status: 101, webSocket: clientSocket });
+    const legacySet = this.legacySocketsByAccount.get(account.accountId);
+    if (legacySet) {
+      legacySet.delete(ws);
+      if (legacySet.size === 0) {
+        this.legacySocketsByAccount.delete(account.accountId);
+      }
+    }
+
+    const remaining = this.getAccountWebSockets(account.accountId).filter(
+      (s) => s !== ws && (s.readyState === undefined || s.readyState === 1)
+    );
+    if (
+      remaining.length === 0 &&
+      this.getActiveSessionForAccount(account.accountId) === null
+    ) {
+      // Do not immediately tombstone an active session on transient WS disconnect;
+      // let the active-session presence grace window handle genuine loss.
+      this.markAccountOffline(account.accountId, 'connection_lost');
+    }
+  }
+
+  public async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
+    await this.webSocketClose(ws, 1011, 'WebSocket error', false);
   }
 
   private evaluateSignalingGate(
@@ -1483,6 +1914,39 @@ export class SignalingCoordinator implements DurableObject {
       });
     }
 
+    // Global IP rate limit for anonymous device registration
+    if (
+      request.method === 'POST' &&
+      url.pathname === '/internal/rate-limit/register'
+    ) {
+      const body = (await request.json().catch(() => ({}))) as {
+        ip?: string;
+      };
+      const ip = typeof body.ip === 'string' && body.ip.trim() ? body.ip.trim() : '';
+      if (!ip) {
+        return Response.json({ allowed: true, retryAfterSec: 0 });
+      }
+      const rate = this.checkSlidingWindowRateLimit(
+        this.registerRateWindows,
+        ip,
+        REGISTER_RATE_LIMIT_MAX_REQUESTS,
+        REGISTER_RATE_LIMIT_WINDOW_MS
+      );
+      if (!rate.allowed) {
+        return Response.json(
+          {
+            error: 'RATE_LIMITED',
+            message: `Too many device registration attempts from this network. Retry in ${rate.retryAfterSec}s.`,
+          },
+          {
+            status: 429,
+            headers: { 'Retry-After': String(rate.retryAfterSec) },
+          }
+        );
+      }
+      return Response.json({ allowed: true, retryAfterSec: 0 });
+    }
+
     // Batch Presence Lookup for Saved/Recent Peer Codes (authenticated & rate-limited)
     if (request.method === 'POST' && url.pathname === '/internal/presence/lookup') {
       const body = (await request.json()) as {
@@ -1529,6 +1993,24 @@ export class SignalingCoordinator implements DurableObject {
         expiresInMs?: number;
       };
       const { requester, target } = body;
+      const inviteRate = this.checkSlidingWindowRateLimit(
+        this.inviteRateWindows,
+        requester.accountId,
+        INVITE_RATE_LIMIT_MAX_REQUESTS,
+        INVITE_RATE_LIMIT_WINDOW_MS
+      );
+      if (!inviteRate.allowed) {
+        return Response.json(
+          {
+            error: 'RATE_LIMITED',
+            message: `Invite rate limit exceeded. Retry in ${inviteRate.retryAfterSec}s.`,
+          },
+          {
+            status: 429,
+            headers: { 'Retry-After': String(inviteRate.retryAfterSec) },
+          }
+        );
+      }
       const intent: InviteIntent = body.intent === 'invite' ? 'invite' : 'connect';
       const inviteMediaSelection =
         intent === 'invite'
@@ -2272,45 +2754,20 @@ export class SignalingCoordinator implements DurableObject {
         timestampIso?: string;
       };
 
-      const gate = this.evaluateSignalingGate(
-        body.caller.accountId,
-        body.sessionId
+      const hb = this.recordSessionHeartbeatForCaller(
+        body.caller,
+        body.sessionId,
+        body.timestampIso
       );
-      if (!gate.allowed) {
-        return errorResponse(gate.status, gate.code, gate.message);
-      }
-
-      const nowIso = body.timestampIso || new Date(this.now()).toISOString();
-      const isHost = body.caller.accountId === gate.session.hostAccountId;
-      this.refreshExistingPresence(body.caller);
-
-      if (isHost) {
-        sql.exec(
-          `UPDATE active_sessions SET last_host_heartbeat_at = ? WHERE session_id = ?`,
-          nowIso,
-          gate.session.sessionId
-        );
-      } else {
-        sql.exec(
-          `UPDATE active_session_viewers
-           SET last_heartbeat_at = ?
-           WHERE session_id = ? AND viewer_account_id = ?`,
-          nowIso,
-          gate.session.sessionId,
-          body.caller.accountId
-        );
-        sql.exec(
-          `UPDATE active_sessions SET last_guest_heartbeat_at = ? WHERE session_id = ?`,
-          nowIso,
-          gate.session.sessionId
-        );
+      if (!hb.ok) {
+        return errorResponse(hb.status, hb.code, hb.message);
       }
 
       return Response.json({
         ok: true,
-        sessionId: gate.session.sessionId,
-        role: isHost ? 'host' : 'guest',
-        heartbeatAt: nowIso,
+        sessionId: hb.sessionId,
+        role: hb.role,
+        heartbeatAt: hb.heartbeatAt,
       });
     }
 
@@ -2540,6 +2997,24 @@ export class SignalingCoordinator implements DurableObject {
       }
 
       if (body.payload) {
+        const signalRate = this.checkSlidingWindowRateLimit(
+          this.signalRateWindows,
+          `${gate.session.sessionId}:${body.caller.accountId}`,
+          SIGNAL_RATE_LIMIT_MAX_REQUESTS,
+          SIGNAL_RATE_LIMIT_WINDOW_MS
+        );
+        if (!signalRate.allowed) {
+          return Response.json(
+            {
+              error: 'RATE_LIMITED',
+              message: `Signaling rate limit exceeded. Retry in ${signalRate.retryAfterSec}s.`,
+            },
+            {
+              status: 429,
+              headers: { 'Retry-After': String(signalRate.retryAfterSec) },
+            }
+          );
+        }
         this.refreshExistingPresence(body.caller);
         const pType = body.payload.type;
         if (
@@ -2601,28 +3076,11 @@ export class SignalingCoordinator implements DurableObject {
       }
 
       const afterSeq = Number(body.afterSeq ?? 0);
-      const rows = sql
-        .exec<SessionSignalRow>(
-          `SELECT * FROM session_signals
-           WHERE session_id = ?
-             AND target_account_id = ?
-             AND seq > ?
-           ORDER BY seq ASC`,
-          gate.session.sessionId,
-          body.caller.accountId,
-          afterSeq
-        )
-        .toArray();
-
-      const signals: WebRtcSignalEnvelope[] = rows.map((row) => ({
-        seq: row.seq,
-        signalId: row.signal_id,
-        sessionId: row.session_id,
-        senderAccountId: row.sender_account_id,
-        targetAccountId: row.target_account_id,
-        payload: JSON.parse(row.payload_json) as WebRtcSignalPayload,
-        createdAt: row.created_at,
-      }));
+      const signals = this.querySessionSignals(
+        gate.session.sessionId,
+        body.caller.accountId,
+        afterSeq
+      );
 
       return Response.json({
         session: gate.session,

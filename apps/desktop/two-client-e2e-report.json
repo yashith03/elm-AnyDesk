@@ -1,32 +1,32 @@
 {
-  "timestamp": "2026-12-02T09:00:41.018Z",
-  "backendUrl": "http://127.0.0.1:57497",
+  "timestamp": "2026-12-03T13:37:46.457Z",
+  "backendUrl": "http://127.0.0.1:51013",
   "clientLogs": {
-    "clientA": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1796201938509-bymags\\client-a.log",
-    "clientB": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1796201938509-bymags\\client-b.log"
+    "clientA": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1796304924165-8r8d7r\\client-a.log",
+    "clientB": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1796304924165-8r8d7r\\client-b.log"
   },
   "passed": true,
   "results": {
     "registration_and_presence": {
       "status": "PASSED",
       "details": {
-        "pidA": 35600,
-        "pidB": 37376,
-        "codeA": "ELM-PFC2-957D",
-        "codeB": "ELM-U7JD-9NJD"
+        "pidA": 29692,
+        "pidB": 36760,
+        "codeA": "ELM-GJN5-RDJR",
+        "codeB": "ELM-62QA-AB9K"
       }
     },
     "send_and_receive_request": {
       "status": "PASSED",
       "details": {
         "waitingCountdown": "02:00",
-        "incomingRequesterCode": "ELM-PFC2-957D"
+        "incomingRequesterCode": "ELM-GJN5-RDJR"
       }
     },
     "accept_and_webrtc_connect": {
       "status": "PASSED",
       "details": {
-        "sessionId": "487fef6d-b5af-4884-8486-ee67535f9d5f",
+        "sessionId": "50031bf1-2b14-42ef-a470-d8b530ec3ae0",
         "roleA": "guest",
         "roleB": "host",
         "connectionStateA": "connected",
@@ -120,16 +120,20 @@
       "details": {
         "selectedSourceName": "DISPLAYScreen 1",
         "sharingStartedByHost": true,
-        "hostCaptureWidth": 1920,
-        "hostCaptureHeight": 1080,
-        "hostCaptureFps": 3,
-        "hostOutboundFramesSent": 5,
+        "hostCaptureWidth": null,
+        "hostCaptureHeight": null,
+        "hostCaptureFps": null,
+        "hostOutboundFramesSent": 8,
         "guestDecodedWidth": 1920,
         "guestDecodedHeight": 1080,
-        "guestInboundFramesDecoded": 5,
-        "guestInboundBytesReceived": 103898,
+        "guestInboundFramesDecoded": 8,
+        "guestInboundBytesReceived": 167388,
         "guestVideoTracksCount": 1,
-        "nonBlankFrame": null,
+        "nonBlankFrame": {
+          "width": 1920,
+          "height": 1080,
+          "nonZeroPixels": 255
+        },
         "captureProtection": {
           "enabled": true,
           "toggleAllowed": true,
@@ -148,7 +152,7 @@
             "hostToolbar": 17
           }
         },
-        "rttMs": 2
+        "rttMs": 1
       }
     },
     "source_switching_10x_b_to_a": {
@@ -265,7 +269,7 @@
     "session_stability_60s": {
       "status": "PASSED",
       "details": {
-        "sessionId": "487fef6d-b5af-4884-8486-ee67535f9d5f",
+        "sessionId": "50031bf1-2b14-42ef-a470-d8b530ec3ae0",
         "holdSeconds": 60,
         "samples": [
           {
@@ -295,13 +299,13 @@
       "status": "PASSED",
       "details": {
         "cardOnA": {
-          "text": "☆Test Friend BOnlineELM-U7JD-9NJDfriend.b@example.com+1 555-0202ConnectInvite⋮",
+          "text": "☆Test Friend BOnlineELM-62QA-AB9Kfriend.b@example.com+1 555-0202ConnectInvite⋮",
           "email": "friend.b@example.com",
           "phone": "+1 555-0202",
           "status": "Online"
         },
         "cardOnB": {
-          "text": "☆Test Friend AOnlineELM-PFC2-957Dfriend.a@example.com+1 555-0101ConnectInvite⋮",
+          "text": "☆Test Friend AOnlineELM-GJN5-RDJRfriend.a@example.com+1 555-0101ConnectInvite⋮",
           "email": "friend.a@example.com",
           "phone": "+1 555-0101",
           "status": "Online"
@@ -318,7 +322,7 @@
     "reverse_roles_a_to_b": {
       "status": "PASSED",
       "details": {
-        "sessionId": "31db9c26-7724-4422-8cc1-3d3653655d3d",
+        "sessionId": "5de06904-bc86-479f-b006-ca361f398d53",
         "roleA": "host",
         "roleB": "guest",
         "videoCapturePassed": true,
@@ -326,17 +330,17 @@
         "sharingStartedByHost": true,
         "hostCaptureWidth": 1920,
         "hostCaptureHeight": 1080,
-        "hostCaptureFps": 5,
+        "hostCaptureFps": 4,
         "hostOutboundFramesSent": 1,
         "guestDecodedWidth": 1920,
         "guestDecodedHeight": 1080,
         "guestInboundFramesDecoded": 1,
-        "guestInboundBytesReceived": 39270,
+        "guestInboundBytesReceived": 57943,
         "guestVideoTracksCount": 1,
         "nonBlankFrame": {
           "width": 1920,
           "height": 1080,
-          "nonZeroPixels": 256
+          "nonZeroPixels": 253
         },
         "captureProtection": {
           "enabled": true,
@@ -348,13 +352,12 @@
             "hostToolbar": true,
             "chat": false,
             "script": false,
-            "sourcePicker": true,
+            "sourcePicker": false,
             "settings": false
           },
           "windowDisplayAffinities": {
             "main": 17,
-            "hostToolbar": 17,
-            "sourcePicker": 17
+            "hostToolbar": 17
           }
         },
         "rttMs": 1
@@ -363,7 +366,7 @@
     "reverse_invite_b_to_a": {
       "status": "PASSED",
       "details": {
-        "sessionId": "1ff19158-29f8-4847-8d53-0aae2bc142df",
+        "sessionId": "45c9f373-2176-43b1-991b-bf93deb2d239",
         "roleA": "guest",
         "roleB": "host"
       }
@@ -371,7 +374,7 @@
     "backend_privacy_audit": {
       "status": "PASSED",
       "details": {
-        "totalBackendRequests": 759,
+        "totalBackendRequests": 250,
         "leaksFound": 0
       }
     }

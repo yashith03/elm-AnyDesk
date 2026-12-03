@@ -464,19 +464,19 @@ if (isInteractive) {
     requestedClientCount === 3
       ? [
           {
-            label: 'Client A (Host)',
+            label: 'Client A',
             userDataDir: userDataA,
             logPath: logPathA,
             side: 'left-third',
           },
           {
-            label: 'Client B (Viewer 1)',
+            label: 'Client B',
             userDataDir: userDataB,
             logPath: logPathB,
             side: 'center-third',
           },
           {
-            label: 'Client C (Viewer 2)',
+            label: 'Client C',
             userDataDir: userDataC,
             logPath: logPathC,
             side: 'right-third',

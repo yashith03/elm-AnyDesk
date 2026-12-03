@@ -338,6 +338,8 @@ export function App(): React.ReactElement {
   const viewerContainerRef = useRef<HTMLDivElement | null>(null);
   const viewerViewportRef = useRef<HTMLDivElement | null>(null);
   const presentationVideoRef = useRef<HTMLVideoElement | null>(null);
+  const lastSnapshotJsonRef = useRef<string>('');
+  const lastOverlayPayloadJsonRef = useRef<string>('');
 
   // One Floating Panel over Active Viewer
   const [floatingChatOpen, setFloatingChatOpen] = useState<boolean>(false);
@@ -556,6 +558,9 @@ export function App(): React.ReactElement {
       (nextRuntime) => {
         if (!mounted) return;
         setPresenceRuntime(nextRuntime);
+        webrtcControllerRef.current?.setWsConnected(
+          Boolean(nextRuntime.wsConnected)
+        );
         const candidate = nextRuntime.snapshot;
         if (!isValidPresenceSnapshot(candidate)) {
           return;
@@ -662,23 +667,37 @@ export function App(): React.ReactElement {
       return;
     }
     snapshotEpochRef.current += 1;
+    lastSnapshotJsonRef.current = JSON.stringify(nextSnapshot);
     setSnapshot(nextSnapshot);
   };
 
   // Background remote invite/session state polling while server-confirmed online
-  // (offline/reconnecting backoff is driven by the main-process presence heartbeat loop)
+  // (adaptive cadence: 2s when outgoing invite pending, 5s idle-visible, 20s in-session,
+  // 25s hidden/minimized, plus instant wake on focus/visibility)
+  const hasActiveSessionForPoll = Boolean(snapshot?.activeSession);
+  const hasPendingOutgoingInviteForPoll = Boolean(snapshot?.outgoingInvite);
   useEffect(() => {
     if (
       !metadata ||
       metadata.windowRole !== 'main' ||
       !account ||
       account.provider === 'test-double' ||
-      presenceRuntime.connectionState !== 'online'
+      presenceRuntime.connectionState !== 'online' ||
+      presenceRuntime.wsConnected === true
     ) {
       return;
     }
 
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const getPollDelayMs = (): number => {
+      if (hasPendingOutgoingInviteForPoll) return 2_000;
+      if (document.visibilityState !== 'visible') return 25_000;
+      if (hasActiveSessionForPoll) return 20_000;
+      return 5_000;
+    };
+
     const poll = async () => {
       const epoch = snapshotEpochRef.current;
       const res = await window.elmDesktop.getPresenceSnapshot();
@@ -689,23 +708,50 @@ export function App(): React.ReactElement {
         res.data &&
         isValidPresenceSnapshot(res.data.snapshot)
       ) {
-        setSnapshot(res.data.snapshot);
+        const nextJson = JSON.stringify(res.data.snapshot);
+        if (nextJson !== lastSnapshotJsonRef.current) {
+          lastSnapshotJsonRef.current = nextJson;
+          setSnapshot(res.data.snapshot);
+        }
       }
     };
 
-    const timer = setInterval(() => {
-      void poll();
-    }, 2000);
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void poll().finally(() => {
+          scheduleNext();
+        });
+      }, getPollDelayMs());
+    };
+
+    const wakePoll = () => {
+      if (document.visibilityState === 'visible') {
+        void poll().finally(() => {
+          scheduleNext();
+        });
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener('visibilitychange', wakePoll);
+    window.addEventListener('focus', wakePoll);
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', wakePoll);
+      window.removeEventListener('focus', wakePoll);
     };
   }, [
     metadata?.windowRole,
     account?.accountId,
     account?.provider,
     presenceRuntime.connectionState,
+    presenceRuntime.wsConnected,
+    hasActiveSessionForPoll,
+    hasPendingOutgoingInviteForPoll,
   ]);
 
   // Countdown & expiry check for outgoing connection request
@@ -810,7 +856,7 @@ export function App(): React.ReactElement {
     void refreshPeerPresence();
     const timer = setInterval(() => {
       void refreshPeerPresence();
-    }, 7000);
+    }, 20_000);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
@@ -1000,6 +1046,7 @@ export function App(): React.ReactElement {
       }
     );
 
+    controller.setWsConnected(Boolean(presenceRuntime.wsConnected));
     webrtcControllerRef.current = controller;
     (
       window as unknown as {
@@ -1315,18 +1362,8 @@ export function App(): React.ReactElement {
         if (active) setLiveDiagnostics(d);
       });
 
-    const interval = setInterval(() => {
-      if (!webrtcControllerRef.current || !active) return;
-      void webrtcControllerRef.current
-        .sampleReadabilityDiagnostics()
-        .then((d) => {
-          if (active) setLiveDiagnostics(d);
-        });
-    }, 1000);
-
     return () => {
       active = false;
-      clearInterval(interval);
       webrtcControllerRef.current?.setDiagnosticsPolling(false);
     };
   }, [optInDiagnostics, activeSessionId]);
@@ -1345,25 +1382,44 @@ export function App(): React.ReactElement {
 
   // Keep floating panel reachable when window shrinks, display scale changes, or sidebars toggle
   useEffect(() => {
+    let rafId: number | null = null;
     const clampToViewport = () => {
       const vp = viewerViewportRef.current;
       const vw = vp ? vp.clientWidth : window.innerWidth;
       const vh = vp ? vp.clientHeight : window.innerHeight;
-      setPanelLayout((prev) =>
-        clampFloatingPanelLayout(prev, vw, vh, {
+      setPanelLayout((prev) => {
+        const next = clampFloatingPanelLayout(prev, vw, vh, {
           chatOpen: floatingChatOpen,
           settingsOpen: floatingSettingsOpen,
-        })
-      );
+        });
+        if (
+          next.x === prev.x &&
+          next.y === prev.y &&
+          next.width === prev.width
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    const scheduleClamp = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        clampToViewport();
+      });
     };
     clampToViewport();
     const vp = viewerViewportRef.current;
-    const ro = vp ? new ResizeObserver(clampToViewport) : null;
+    const ro = vp ? new ResizeObserver(scheduleClamp) : null;
     if (vp && ro) ro.observe(vp);
-    window.addEventListener('resize', clampToViewport);
+    window.addEventListener('resize', scheduleClamp);
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       ro?.disconnect();
-      window.removeEventListener('resize', clampToViewport);
+      window.removeEventListener('resize', scheduleClamp);
     };
   }, [floatingChatOpen, floatingSettingsOpen, activeSessionId]);
 
@@ -1516,25 +1572,48 @@ export function App(): React.ReactElement {
     const video = guestVideoRef.current;
     if (!video) return;
 
+    let rafId: number | null = null;
     const updateDims = () => {
-      if (!guestVideoRef.current) return;
-      setRenderedDimensions({
-        clientWidth: guestVideoRef.current.clientWidth,
-        clientHeight: guestVideoRef.current.clientHeight,
-        videoWidth: guestVideoRef.current.videoWidth,
-        videoHeight: guestVideoRef.current.videoHeight,
-        dpr: window.devicePixelRatio || 1,
+      const el = guestVideoRef.current;
+      if (!el) return;
+      const clientWidth = el.clientWidth;
+      const clientHeight = el.clientHeight;
+      const videoWidth = el.videoWidth;
+      const videoHeight = el.videoHeight;
+      const dpr = window.devicePixelRatio || 1;
+      setRenderedDimensions((prev) => {
+        if (
+          prev &&
+          prev.clientWidth === clientWidth &&
+          prev.clientHeight === clientHeight &&
+          prev.videoWidth === videoWidth &&
+          prev.videoHeight === videoHeight &&
+          prev.dpr === dpr
+        ) {
+          return prev;
+        }
+        return { clientWidth, clientHeight, videoWidth, videoHeight, dpr };
+      });
+    };
+    const scheduleUpdateDims = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        updateDims();
       });
     };
 
     updateDims();
-    const ro = new ResizeObserver(updateDims);
+    const ro = new ResizeObserver(scheduleUpdateDims);
     ro.observe(video);
-    window.addEventListener('resize', updateDims);
+    window.addEventListener('resize', scheduleUpdateDims);
 
     return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       ro.disconnect();
-      window.removeEventListener('resize', updateDims);
+      window.removeEventListener('resize', scheduleUpdateDims);
     };
   }, [webrtcSnap?.guestVideoTracksCount, viewerMode]);
 
@@ -1763,9 +1842,10 @@ export function App(): React.ReactElement {
   useEffect(() => {
     if (metadata?.windowRole !== 'main') return;
     if (!isHostInActiveSession || !snapshot?.activeSession || !webrtcSnap) {
+      lastOverlayPayloadJsonRef.current = '';
       return;
     }
-    void window.elmDesktop.syncHostOverlayState({
+    const overlayPayload = {
       sessionActive: true,
       sessionId: snapshot.activeSession.sessionId,
       peerDisplayName: snapshot.activeSession.guestDisplayName,
@@ -1794,7 +1874,13 @@ export function App(): React.ReactElement {
       selectedSourceId,
       playWasapiTestTone,
       hasUnreadChat,
-    });
+    };
+    const nextOverlayJson = JSON.stringify(overlayPayload);
+    if (nextOverlayJson === lastOverlayPayloadJsonRef.current) {
+      return;
+    }
+    lastOverlayPayloadJsonRef.current = nextOverlayJson;
+    void window.elmDesktop.syncHostOverlayState(overlayPayload);
   }, [
     metadata?.windowRole,
     isHostInActiveSession,

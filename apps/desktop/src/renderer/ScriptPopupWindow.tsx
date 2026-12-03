@@ -181,7 +181,10 @@ export function ScriptPopupWindow(props: {
     );
 
     if (count === 0) {
-      el.style.paddingBottom = `${Math.min(24, maxSafePadBottom)}px`;
+      const emptyPad = `${Math.min(24, maxSafePadBottom)}px`;
+      if (el.style.paddingBottom !== emptyPad) {
+        el.style.paddingBottom = emptyPad;
+      }
       anchorsRef.current = [];
       maxScrollRef.current = Math.max(0, el.scrollHeight - el.clientHeight);
       commitProgress({ activeIndex: -1, fills: [] });
@@ -203,7 +206,10 @@ export function ScriptPopupWindow(props: {
       16,
       Math.min(desiredForSlides, maxSafePadBottom)
     );
-    el.style.paddingBottom = `${neededBottom}px`;
+    const nextPad = `${neededBottom}px`;
+    if (el.style.paddingBottom !== nextPad) {
+      el.style.paddingBottom = nextPad;
+    }
 
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
     maxScrollRef.current = maxScroll;
@@ -236,14 +242,26 @@ export function ScriptPopupWindow(props: {
     if (editing) return;
     const el = readerRef.current;
     if (!el) return;
+    // measureAndSyncProgress mutates padding on the observed element; run it
+    // outside the ResizeObserver delivery pass (coalesced) so Chromium does not
+    // report "ResizeObserver loop completed with undelivered notifications".
+    let roTimer: ReturnType<typeof setTimeout> | null = null;
     const onResize = () => measureAndSyncProgress();
+    const onObservedResize = () => {
+      if (roTimer !== null) return;
+      roTimer = setTimeout(() => {
+        roTimer = null;
+        measureAndSyncProgress();
+      }, 0);
+    };
     window.addEventListener('resize', onResize);
     const ro =
       typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(onResize)
+        ? new ResizeObserver(onObservedResize)
         : null;
     ro?.observe(el);
     return () => {
+      if (roTimer !== null) clearTimeout(roTimer);
       window.removeEventListener('resize', onResize);
       ro?.disconnect();
     };

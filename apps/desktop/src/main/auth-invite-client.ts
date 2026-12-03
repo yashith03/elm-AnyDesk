@@ -17,6 +17,7 @@ import {
   type ApiHealthResponse,
   type ApprovedSessionSummary,
   type BackendCompatibilityStatus,
+  type CoordinatorServerEvent,
   type DevicePresenceConnectionState,
   type DeviceRegistrationStatus,
   type HostMediaSelection,
@@ -115,6 +116,8 @@ export interface DesktopAuthControllerOptions {
   readonly maxBackoffMs?: number;
   readonly requestTimeoutMs?: number;
   readonly onPresenceStatusChanged?: (status: PresenceRuntimeStatus) => void;
+  readonly onSessionSignalReceived?: (envelope: WebRtcSignalEnvelope) => void;
+  readonly onSessionEventReceived?: (event: CoordinatorServerEvent) => void;
 }
 
 export class DesktopAuthAndInviteController {
@@ -126,6 +129,12 @@ export class DesktopAuthAndInviteController {
   private readonly requestTimeoutMs: number;
   private readonly onPresenceStatusChanged?: (
     status: PresenceRuntimeStatus
+  ) => void;
+  private readonly onSessionSignalReceived?: (
+    envelope: WebRtcSignalEnvelope
+  ) => void;
+  private readonly onSessionEventReceived?: (
+    event: CoordinatorServerEvent
   ) => void;
   private persisted: PersistedDesktopState;
 
@@ -171,6 +180,15 @@ export class DesktopAuthAndInviteController {
   };
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
   private activePresenceRequest: Promise<PresenceRuntimeStatus> | null = null;
+  private presenceWs: WebSocket | null = null;
+  private wsConnected = false;
+  private wsConnecting = false;
+  private wsConnectAttempt = 0;
+  private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsPingTimer: ReturnType<typeof setInterval> | null = null;
+  private wsPresenceKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private wsLastSyncedSessionId: string | null = null;
+  private wsLastReceivedSignalSeq = 0;
   private shuttingDown = false;
   private shutdownPromise: Promise<void> | null = null;
   private readonly activeAbortControllers = new Set<AbortController>();
@@ -195,6 +213,8 @@ export class DesktopAuthAndInviteController {
     this.maxBackoffMs = options?.maxBackoffMs ?? 30_000;
     this.requestTimeoutMs = options?.requestTimeoutMs ?? 8000;
     this.onPresenceStatusChanged = options?.onPresenceStatusChanged;
+    this.onSessionSignalReceived = options?.onSessionSignalReceived;
+    this.onSessionEventReceived = options?.onSessionEventReceived;
     this.persisted = this.loadPersistedState();
     this.rebuildTokenIndex();
   }
@@ -698,6 +718,7 @@ export class DesktopAuthAndInviteController {
     return {
       connectionState: this.presenceConnectionState,
       serverConfirmedOnline: this.serverConfirmedOnline,
+      wsConnected: this.wsConnected,
       lastConfirmedAt: this.lastPresenceConfirmedAt,
       consecutiveFailures: this.presenceConsecutiveFailures,
       snapshot: this.lastPresenceSnapshot,
@@ -862,6 +883,384 @@ export class DesktopAuthAndInviteController {
       clearTimeout(this.presenceTimer);
       this.presenceTimer = null;
     }
+    this.closePresenceWebSocket();
+  }
+
+  private clearWsTimers(): void {
+    if (this.wsReconnectTimer !== null) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    if (this.wsPingTimer !== null) {
+      clearInterval(this.wsPingTimer);
+      this.wsPingTimer = null;
+    }
+    if (this.wsPresenceKeepaliveTimer !== null) {
+      clearInterval(this.wsPresenceKeepaliveTimer);
+      this.wsPresenceKeepaliveTimer = null;
+    }
+  }
+
+  private closePresenceWebSocket(): void {
+    this.clearWsTimers();
+    this.wsConnecting = false;
+    const wasConnected = this.wsConnected;
+    this.wsConnected = false;
+    const ws = this.presenceWs;
+    this.presenceWs = null;
+    if (ws) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        if (ws.readyState === 0 || ws.readyState === 1) {
+          ws.close(1000, 'Client closed');
+        }
+      } catch {
+        // Ignore close errors
+      }
+    }
+    if (wasConnected) {
+      this.emitPresenceStatus();
+    }
+  }
+
+  private scheduleWsReconnect(): void {
+    if (
+      this.shuttingDown ||
+      !this.isRemoteDeviceMode() ||
+      !this.persisted.registeredAccount ||
+      !this.persisted.registeredToken ||
+      this.wsReconnectTimer !== null ||
+      this.wsConnected ||
+      this.wsConnecting
+    ) {
+      return;
+    }
+    this.wsConnectAttempt += 1;
+    const baseDelay = this.computeRetryBackoffMs(this.wsConnectAttempt);
+    const jitterMs = Math.floor(Math.random() * 500);
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = null;
+      this.connectPresenceWebSocket();
+    }, baseDelay + jitterMs);
+    if (typeof this.wsReconnectTimer.unref === 'function') {
+      this.wsReconnectTimer.unref();
+    }
+  }
+
+  private connectPresenceWebSocket(): void {
+    if (
+      this.shuttingDown ||
+      !this.isRemoteDeviceMode() ||
+      !this.persisted.registeredAccount ||
+      !this.persisted.registeredToken ||
+      typeof globalThis.WebSocket !== 'function'
+    ) {
+      return;
+    }
+    if (this.wsConnected || this.wsConnecting) {
+      return;
+    }
+    const token = this.persisted.registeredToken;
+    if (!token) return;
+
+    let wsUrl: string;
+    try {
+      const parsedUrl = new URL(this.apiBaseUrl);
+      parsedUrl.protocol = parsedUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+      parsedUrl.pathname = `${parsedUrl.pathname.replace(/\/+$/, '')}/ws`;
+      parsedUrl.searchParams.set('token', token);
+      wsUrl = parsedUrl.toString();
+    } catch {
+      return;
+    }
+
+    this.wsConnecting = true;
+    let ws: WebSocket;
+    try {
+      ws = new globalThis.WebSocket(wsUrl);
+    } catch {
+      this.wsConnecting = false;
+      this.scheduleWsReconnect();
+      return;
+    }
+
+    this.presenceWs = ws;
+
+    ws.onopen = () => {
+      if (this.presenceWs !== ws || this.shuttingDown) {
+        try {
+          ws.close(1000, 'Superseded');
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      this.wsConnecting = false;
+      this.wsConnected = true;
+      this.wsConnectAttempt = 0;
+      this.presenceConsecutiveFailures = 0;
+      this.presenceInBackoff = false;
+      this.serverConfirmedOnline = true;
+      this.presenceConnectionState = 'online';
+      this.lastPresenceConfirmedAt = new Date().toISOString();
+
+      // Suppress redundant HTTP presence heartbeat timer while WS is healthy
+      if (this.presenceTimer !== null) {
+        clearTimeout(this.presenceTimer);
+        this.presenceTimer = null;
+      }
+
+      // 25s edge-handled 'ping' keepalive (0 DO wakeups via setWebSocketAutoResponse)
+      this.wsPingTimer = setInterval(() => {
+        if (this.presenceWs === ws && ws.readyState === 1) {
+          try {
+            ws.send('ping');
+          } catch {
+            // Handled by onclose/onerror
+          }
+        }
+      }, 25_000);
+      if (typeof this.wsPingTimer.unref === 'function') {
+        this.wsPingTimer.unref();
+      }
+
+      // 45s lightweight presence refresh (well within 60s PRESENCE_STALE_TIMEOUT_MS, 0 Worker HTTP reqs)
+      this.wsPresenceKeepaliveTimer = setInterval(() => {
+        if (this.presenceWs === ws && ws.readyState === 1) {
+          try {
+            ws.send(JSON.stringify({ type: 'presence:ping', lightweight: true }));
+          } catch {
+            // Handled by onclose/onerror
+          }
+        }
+      }, 45_000);
+      if (typeof this.wsPresenceKeepaliveTimer.unref === 'function') {
+        this.wsPresenceKeepaliveTimer.unref();
+      }
+
+      // Recover any missed session signals immediately upon WS connect/reconnect
+      const activeSessionId =
+        this.lastPresenceSnapshot?.activeSession?.sessionId ?? null;
+      if (activeSessionId) {
+        const afterSeq =
+          this.wsLastSyncedSessionId === activeSessionId
+            ? this.wsLastReceivedSignalSeq
+            : 0;
+        this.wsLastSyncedSessionId = activeSessionId;
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'session:sync',
+              sessionId: activeSessionId,
+              afterSeq,
+            })
+          );
+        } catch {
+          // Ignore
+        }
+      }
+
+      this.emitPresenceStatus();
+    };
+
+    ws.onmessage = (event) => {
+      if (this.presenceWs !== ws || this.shuttingDown) return;
+      const raw =
+        typeof event.data === 'string'
+          ? event.data
+          : event.data instanceof ArrayBuffer
+          ? new TextDecoder().decode(event.data)
+          : '';
+      if (!raw || raw === 'pong') return;
+      this.handlePresenceWsMessage(raw);
+    };
+
+    const handleDisconnect = () => {
+      if (this.presenceWs !== ws) return;
+      this.presenceWs = null;
+      this.wsConnecting = false;
+      const wasConnected = this.wsConnected;
+      this.wsConnected = false;
+      this.clearWsTimers();
+      if (wasConnected) {
+        this.emitPresenceStatus();
+      }
+      if (
+        !this.shuttingDown &&
+        this.isRemoteDeviceMode() &&
+        this.persisted.registeredAccount &&
+        this.persisted.registeredToken
+      ) {
+        // Immediately restore HTTP presence heartbeat fallback while WS reconnects
+        if (this.presenceTimer === null && !this.activePresenceRequest) {
+          this.scheduleNextPresenceTick(
+            this.serverConfirmedOnline ? this.heartbeatIntervalMs : 1_000
+          );
+        }
+        this.scheduleWsReconnect();
+      }
+    };
+
+    ws.onclose = handleDisconnect;
+    ws.onerror = handleDisconnect;
+  }
+
+  private handlePresenceWsMessage(raw: string): void {
+    let event: CoordinatorServerEvent;
+    try {
+      event = JSON.parse(raw) as CoordinatorServerEvent;
+    } catch {
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    switch (event.type) {
+      case 'presence:pong': {
+        this.lastPresenceConfirmedAt = event.serverTime || nowIso;
+        return;
+      }
+      case 'presence:snapshot': {
+        this.lastPresenceConfirmedAt = nowIso;
+        if (!event.snapshot.activeSession) {
+          this.wsLastSyncedSessionId = null;
+          this.wsLastReceivedSignalSeq = 0;
+        }
+        this.commitSnapshot(event.snapshot, this.snapshotGeneration, {
+          authoritative: false,
+          emit: true,
+        });
+        return;
+      }
+      case 'invite:incoming': {
+        const prev = this.lastPresenceSnapshot;
+        if (!prev) return;
+        const incomingInvites = [
+          ...prev.incomingInvites.filter(
+            (inv) => inv.inviteId !== event.invite.inviteId
+          ),
+          event.invite,
+        ];
+        this.commitSnapshot(
+          { ...prev, incomingInvites },
+          this.snapshotGeneration,
+          { authoritative: true, emit: true }
+        );
+        return;
+      }
+      case 'invite:updated': {
+        const prev = this.lastPresenceSnapshot;
+        if (!prev) return;
+        const incomingInvites = prev.incomingInvites.filter(
+          (inv) =>
+            inv.inviteId !== event.invite.inviteId ||
+            event.invite.status === 'pending'
+        );
+        const isOutgoing =
+          prev.outgoingInvite?.inviteId === event.invite.inviteId;
+        const outgoingInvite = isOutgoing
+          ? event.invite.status === 'pending'
+            ? event.invite
+            : null
+          : prev.outgoingInvite;
+        const recentExpiredOutgoingInvite =
+          isOutgoing && event.invite.status === 'expired'
+            ? event.invite
+            : prev.recentExpiredOutgoingInvite ?? null;
+        this.commitSnapshot(
+          {
+            ...prev,
+            incomingInvites,
+            outgoingInvite,
+            recentExpiredOutgoingInvite,
+          },
+          this.snapshotGeneration,
+          { authoritative: true, emit: true }
+        );
+        return;
+      }
+      case 'session:approved': {
+        const prev = this.lastPresenceSnapshot;
+        this.wsLastSyncedSessionId = event.session.sessionId;
+        this.wsLastReceivedSignalSeq = 0;
+        if (prev) {
+          this.commitSnapshot(
+            {
+              ...prev,
+              incomingInvites: [],
+              outgoingInvite: null,
+              recentExpiredOutgoingInvite: null,
+              activeSession: event.session,
+            },
+            this.snapshotGeneration,
+            { authoritative: true, emit: true }
+          );
+        }
+        this.onSessionEventReceived?.(event);
+        return;
+      }
+      case 'session:viewer-joined':
+      case 'session:viewer-left': {
+        const prev = this.lastPresenceSnapshot;
+        if (prev) {
+          this.commitSnapshot(
+            {
+              ...prev,
+              activeSession: event.session,
+            },
+            this.snapshotGeneration,
+            { authoritative: true, emit: true }
+          );
+        }
+        this.onSessionEventReceived?.(event);
+        return;
+      }
+      case 'session:ended': {
+        const prev = this.lastPresenceSnapshot;
+        this.wsLastSyncedSessionId = null;
+        this.wsLastReceivedSignalSeq = 0;
+        if (prev && prev.activeSession?.sessionId === event.sessionId) {
+          this.commitSnapshot(
+            {
+              ...prev,
+              activeSession: null,
+            },
+            this.snapshotGeneration,
+            { authoritative: true, emit: true }
+          );
+        }
+        this.onSessionEventReceived?.(event);
+        return;
+      }
+      case 'session:signal': {
+        if (this.wsLastSyncedSessionId !== event.envelope.sessionId) {
+          this.wsLastSyncedSessionId = event.envelope.sessionId;
+          this.wsLastReceivedSignalSeq = 0;
+        }
+        if (event.envelope.seq > this.wsLastReceivedSignalSeq) {
+          this.wsLastReceivedSignalSeq = event.envelope.seq;
+        }
+        this.onSessionSignalReceived?.(event.envelope);
+        return;
+      }
+      case 'session:signals-batch': {
+        if (this.wsLastSyncedSessionId !== event.sessionId) {
+          this.wsLastSyncedSessionId = event.sessionId;
+          this.wsLastReceivedSignalSeq = 0;
+        }
+        for (const env of event.signals) {
+          if (env.seq > this.wsLastReceivedSignalSeq) {
+            this.wsLastReceivedSignalSeq = env.seq;
+          }
+          this.onSessionSignalReceived?.(env);
+        }
+        return;
+      }
+      default:
+        return;
+    }
   }
 
   private scheduleNextPresenceTick(delayMs: number): void {
@@ -995,7 +1394,16 @@ export class DesktopAuthAndInviteController {
         if (!this.backendCompatibility.checked) {
           void this.checkBackendCompatibility();
         }
-        this.scheduleNextPresenceTick(this.heartbeatIntervalMs);
+        if (
+          !this.wsConnected &&
+          !this.wsConnecting &&
+          this.wsReconnectTimer === null
+        ) {
+          this.connectPresenceWebSocket();
+        }
+        if (!this.wsConnected) {
+          this.scheduleNextPresenceTick(this.heartbeatIntervalMs);
+        }
       } else {
         this.presenceConsecutiveFailures += 1;
         this.presenceInBackoff = true;
@@ -1728,6 +2136,7 @@ export class DesktopAuthAndInviteController {
             options?.subReason ?? options?.reason ?? 'connection_lost',
         }),
       });
+      this.closePresenceWebSocket();
       if (!disc.ok) {
         return {
           ok: false,
@@ -2606,6 +3015,28 @@ export class DesktopAuthAndInviteController {
   > {
     if (this.isRemoteDeviceMode()) {
       const nowMs = params.timestampMs ?? Date.now();
+      if (this.wsConnected && this.presenceWs?.readyState === 1) {
+        try {
+          this.presenceWs.send(
+            JSON.stringify({
+              type: 'session:heartbeat',
+              sessionId: params.sessionId,
+              timestampMs: nowMs,
+            })
+          );
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              ok: true,
+              sessionId: params.sessionId,
+              heartbeatAtMs: nowMs,
+            },
+          };
+        } catch {
+          // Fall back to HTTP /sessions/heartbeat below
+        }
+      }
       const res = await this.fetchRemoteApi<{
         ok: boolean;
         sessionId: string;
@@ -2873,6 +3304,44 @@ export class DesktopAuthAndInviteController {
     }>
   > {
     if (this.isRemoteDeviceMode()) {
+      if (this.wsConnected && this.presenceWs?.readyState === 1) {
+        try {
+          this.presenceWs.send(
+            JSON.stringify({
+              type: 'session:signal',
+              sessionId: params.sessionId,
+              ...(params.targetAccountId
+                ? { targetAccountId: params.targetAccountId }
+                : {}),
+              payload: params.payload,
+            })
+          );
+          const session = this.lastPresenceSnapshot?.activeSession;
+          const senderId =
+            params.senderAccountId ||
+            this.persisted.registeredAccount?.accountId ||
+            '';
+          return {
+            ok: true,
+            status: 200,
+            data: {
+              admitted: true,
+              session: session as ApprovedSessionSummary,
+              envelope: {
+                seq: 0,
+                signalId: crypto.randomUUID(),
+                sessionId: params.sessionId,
+                senderAccountId: senderId,
+                targetAccountId: params.targetAccountId ?? '',
+                payload: params.payload,
+                createdAt: new Date().toISOString(),
+              },
+            },
+          };
+        } catch {
+          // Fall back to HTTP /sessions/signal below
+        }
+      }
       return this.fetchRemoteApi<{
         admitted: boolean;
         session: ApprovedSessionSummary;
@@ -3012,12 +3481,21 @@ export class DesktopAuthAndInviteController {
         sessionId: params.sessionId,
         afterSeq: String(params.afterSeq ?? 0),
       });
-      return this.fetchRemoteApi<{
+      const res = await this.fetchRemoteApi<{
         session: ApprovedSessionSummary;
         signals: readonly WebRtcSignalEnvelope[];
       }>(`/sessions/signals?${qs.toString()}`, {
         method: 'GET',
       });
+      if (res.ok && res.data?.signals?.length) {
+        this.wsLastSyncedSessionId = params.sessionId;
+        for (const env of res.data.signals) {
+          if (env.seq > this.wsLastReceivedSignalSeq) {
+            this.wsLastReceivedSignalSeq = env.seq;
+          }
+        }
+      }
+      return res;
     }
     const current = this.getCurrentAccount();
     const receiverId = params.receiverAccountId || current?.accountId;

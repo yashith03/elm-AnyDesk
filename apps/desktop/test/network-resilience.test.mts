@@ -7,8 +7,14 @@ import {
 import {
   AdaptiveVideoController,
   LinkRecoveryTracker,
+  SESSION_HTTP_HEARTBEAT_INTERVAL_MS,
+  SIGNAL_POLL_FAST_MS,
+  SIGNAL_POLL_STEADY_MS,
+  SIGNAL_POLL_WS_CONNECTING_MS,
+  SIGNAL_POLL_WS_SAFETY_MS,
   VIDEO_QUALITY_TIERS,
   classifySampleQualityTier,
+  computeAdaptiveSignalPollIntervalMs,
   formatNetDiagnosticLog,
   getVideoTierBitrate,
 } from '../src/shared/network-resilience.ts';
@@ -327,4 +333,88 @@ test('Network Resilience: [ELM-NET] diagnostic logs are sanitized and never leak
   assert.ok(line.includes('Bearer [REDACTED]'));
   assert.ok(!line.includes('super-secret-token'));
   assert.ok(!line.includes('\n'));
+});
+
+test('Phase 1 Cost Optimization: adaptive signal polling switches between 350ms fast and 5000ms steady', () => {
+  assert.equal(SESSION_HTTP_HEARTBEAT_INTERVAL_MS, 15_000);
+  // Steady connected state -> 5000ms
+  assert.equal(
+    computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: false,
+      hasActiveNegotiation: false,
+      iceRestartInProgress: false,
+      primaryState: 'connected',
+      primarySettled: true,
+      allExtraLinksSettled: true,
+    }),
+    SIGNAL_POLL_STEADY_MS
+  );
+  // Extra viewer joining -> 350ms
+  assert.equal(
+    computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: false,
+      hasActiveNegotiation: false,
+      iceRestartInProgress: false,
+      primaryState: 'connected',
+      primarySettled: true,
+      allExtraLinksSettled: false,
+    }),
+    SIGNAL_POLL_FAST_MS
+  );
+  // Reconnecting / ICE restart / active negotiation -> 350ms
+  assert.equal(
+    computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: false,
+      hasActiveNegotiation: false,
+      iceRestartInProgress: true,
+      primaryState: 'reconnecting',
+      primarySettled: false,
+      allExtraLinksSettled: true,
+    }),
+    SIGNAL_POLL_FAST_MS
+  );
+});
+
+test('Phase 3 WebSocket Optimization: backs off HTTP signal polling when WS is connected and restores 350ms fallback on drop', () => {
+  assert.equal(SIGNAL_POLL_WS_CONNECTING_MS, 2000);
+  assert.equal(SIGNAL_POLL_WS_SAFETY_MS, 30_000);
+  // WS connected & settled -> 30s safety-net poll
+  assert.equal(
+    computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: false,
+      hasActiveNegotiation: false,
+      iceRestartInProgress: false,
+      primaryState: 'connected',
+      primarySettled: true,
+      allExtraLinksSettled: true,
+      wsConnected: true,
+    }),
+    SIGNAL_POLL_WS_SAFETY_MS
+  );
+  // WS connected & connecting/renegotiating -> 2s safety-net poll
+  assert.equal(
+    computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: false,
+      hasActiveNegotiation: true,
+      iceRestartInProgress: false,
+      primaryState: 'connecting',
+      primarySettled: false,
+      allExtraLinksSettled: true,
+      wsConnected: true,
+    }),
+    SIGNAL_POLL_WS_CONNECTING_MS
+  );
+  // WS dropped while connecting -> immediately reverts to 350ms HTTP fallback
+  assert.equal(
+    computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: false,
+      hasActiveNegotiation: true,
+      iceRestartInProgress: false,
+      primaryState: 'connecting',
+      primarySettled: false,
+      allExtraLinksSettled: true,
+      wsConnected: false,
+    }),
+    SIGNAL_POLL_FAST_MS
+  );
 });

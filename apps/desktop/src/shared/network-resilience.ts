@@ -432,6 +432,40 @@ export class LinkRecoveryTracker {
   }
 }
 
+export const SIGNAL_POLL_FAST_MS = 350;
+export const SIGNAL_POLL_STEADY_MS = 5000;
+export const SIGNAL_POLL_WS_CONNECTING_MS = 2000;
+export const SIGNAL_POLL_WS_SAFETY_MS = 30_000;
+export const SESSION_HTTP_HEARTBEAT_INTERVAL_MS = 15_000;
+
+export function computeAdaptiveSignalPollIntervalMs(params: {
+  readonly pumpAgainRequested: boolean;
+  readonly hasActiveNegotiation: boolean;
+  readonly iceRestartInProgress: boolean;
+  readonly primaryState: TransportHealthState;
+  readonly primarySettled: boolean;
+  readonly allExtraLinksSettled: boolean;
+  readonly wsConnected?: boolean;
+}): number {
+  const needsFastSignals =
+    params.pumpAgainRequested ||
+    params.hasActiveNegotiation ||
+    params.iceRestartInProgress ||
+    params.primaryState === 'connecting' ||
+    params.primaryState === 'reconnecting' ||
+    !params.primarySettled ||
+    !params.allExtraLinksSettled;
+  if (params.wsConnected) {
+    return needsFastSignals
+      ? SIGNAL_POLL_WS_CONNECTING_MS
+      : SIGNAL_POLL_WS_SAFETY_MS;
+  }
+  if (needsFastSignals) {
+    return SIGNAL_POLL_FAST_MS;
+  }
+  return SIGNAL_POLL_STEADY_MS;
+}
+
 export function formatNetDiagnosticLog(params: {
   readonly event: string;
   readonly sessionId: string;

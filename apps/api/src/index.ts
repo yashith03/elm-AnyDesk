@@ -111,6 +111,29 @@ function getHmacSecret(env: Env): string {
   );
 }
 
+const STATELESS_HOT_PATH_ROUTES = new Set<string>([
+  '/presence/state',
+  '/presence/heartbeat',
+  '/presence/lookup',
+  '/presence/connect',
+  '/presence/disconnect',
+  '/sessions/heartbeat',
+  '/sessions/signals',
+  '/sessions/signal',
+  '/sessions/check-liveness',
+]);
+
+const ACCOUNT_AUTH_CACHE_TTL_MS = 60_000;
+const ACCOUNT_AUTH_CACHE_MAX_ENTRIES = 2_000;
+const accountAuthCache = new Map<
+  string,
+  { readonly account: AccountProfile | null; readonly expiresAtMs: number }
+>();
+
+function invalidateAccountAuthCache(accountId: string): void {
+  accountAuthCache.delete(accountId);
+}
+
 async function authenticateRequest(
   request: Request,
   env: Env
@@ -125,6 +148,30 @@ async function authenticateRequest(
 
   const claims = await verifySessionToken(bearerToken, getHmacSecret(env));
   if (!claims) return null;
+
+  // On high-frequency polling/heartbeat/signaling hot paths, cache the D1
+  // account check for 60s per isolate so revocation/deletion takes effect
+  // within <=60s while eliminating >99% of D1 reads. Sensitive routes
+  // (/auth/me, /ws, /invites*, /sessions/disconnect) always check D1 directly.
+  if (STATELESS_HOT_PATH_ROUTES.has(url.pathname)) {
+    const nowMs = Date.now();
+    const cached = accountAuthCache.get(claims.accountId);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.account;
+    }
+    const stored = await findAccountById(env.DB, claims.accountId);
+    if (accountAuthCache.size >= ACCOUNT_AUTH_CACHE_MAX_ENTRIES) {
+      const oldestKey = accountAuthCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        accountAuthCache.delete(oldestKey);
+      }
+    }
+    accountAuthCache.set(claims.accountId, {
+      account: stored,
+      expiresAtMs: nowMs + ACCOUNT_AUTH_CACHE_TTL_MS,
+    });
+    return stored;
+  }
 
   const stored = await findAccountById(env.DB, claims.accountId);
   return stored;
@@ -356,7 +403,7 @@ export function createApiWorker(deps?: ApiWorkerDependencies): ExportedHandler<E
           phase: 'phase-5-staging-and-installer-pilot',
           protocolVersion: PROTOCOL_VERSION,
           timestamp: new Date().toISOString(),
-          capabilities: [...REQUIRED_API_CAPABILITIES],
+          capabilities: [...REQUIRED_API_CAPABILITIES, 'ws_hibernation'],
         };
         return withCors(Response.json(payload));
       }
@@ -470,6 +517,7 @@ export function createApiWorker(deps?: ApiWorkerDependencies): ExportedHandler<E
           env.DB,
           externalIdentity
         );
+        invalidateAccountAuthCache(account.accountId);
         const { token, expiresAt } = await signSessionToken(
           account,
           getHmacSecret(env)
@@ -497,6 +545,22 @@ export function createApiWorker(deps?: ApiWorkerDependencies): ExportedHandler<E
 
       // 3b. Anonymous Device Registration (No Login Required): POST /devices/register
       if (request.method === 'POST' && url.pathname === '/devices/register') {
+        const clientIp =
+          request.headers.get('CF-Connecting-IP')?.trim() ||
+          request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+          '';
+        if (clientIp) {
+          const rateRes = await getCoordinatorStub(env).fetch(
+            new Request('https://coordinator.internal/internal/rate-limit/register', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ip: clientIp }),
+            })
+          );
+          if (rateRes.status === 429) {
+            return withCors(rateRes);
+          }
+        }
         const body = (await request.json().catch(() => ({}))) as {
           deviceId?: string;
           deviceSecret?: string;
@@ -520,6 +584,7 @@ export function createApiWorker(deps?: ApiWorkerDependencies): ExportedHandler<E
           return jsonError(status, result.error, message);
         }
 
+        invalidateAccountAuthCache(result.account.accountId);
         const { token, expiresAt } = await signSessionToken(
           result.account,
           getHmacSecret(env)

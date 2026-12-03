@@ -42,7 +42,7 @@
         "INSTALLER_VERSION": "2.0.0",
         "INSTALLER_FILENAME": "Elm-Anydesk v2.0.exe",
         "INSTALLER_DOWNLOAD_URL": "https://elm-anydesk-api-staging.elm-api.workers.dev/download",
-        "INSTALLER_SHA256": "890198b632a2c33f6dfbde66cf8b52ad06ec05f5c36dd2ded2ba6e14831211e8",
+        "INSTALLER_SHA256": "28fb2950b186b1b766d7a95424205cf7143ad1dfcbe1801970fa6227fdb69342",
         "PILOT_STUN_ONLY": "true",
         "AUTO_UPDATE_ENABLED": "false"
       },

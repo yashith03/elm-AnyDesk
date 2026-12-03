@@ -26,10 +26,14 @@ function mapRowToProfile(row: AccountRow): AccountProfile {
   };
 }
 
+const ensuredAccountsDbs = new WeakSet<D1Database>();
+const ensuredDeviceCredsDbs = new WeakSet<D1Database>();
+
 /**
  * Ensures the schema exists on D1 (safe idempotent guard in addition to migrations).
  */
 export async function ensureAccountsSchema(db: D1Database): Promise<void> {
+  if (ensuredAccountsDbs.has(db)) return;
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS accounts (
@@ -44,6 +48,7 @@ export async function ensureAccountsSchema(db: D1Database): Promise<void> {
       )`
     )
     .run();
+  ensuredAccountsDbs.add(db);
 }
 
 /**
@@ -238,6 +243,7 @@ function timingSafeEqualHex(a: string, b: string): boolean {
 }
 
 export async function ensureDeviceCredentialsSchema(db: D1Database): Promise<void> {
+  if (ensuredDeviceCredsDbs.has(db)) return;
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS device_credentials (
@@ -248,6 +254,7 @@ export async function ensureDeviceCredentialsSchema(db: D1Database): Promise<voi
       )`
     )
     .run();
+  ensuredDeviceCredsDbs.add(db);
 }
 
 /**

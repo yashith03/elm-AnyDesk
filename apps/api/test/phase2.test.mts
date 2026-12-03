@@ -2465,6 +2465,418 @@ test('Network Resilience: active-session 60s presence grace, heartbeat presence 
   );
 });
 
+test('Phase 1 Hardening: hot-path D1 auth cache eliminates repeated reads while sensitive routes enforce immediate revocation', async () => {
+  const env = createTestEnv();
+  const testAuth = new TestDoubleAuthProvider({
+    'code-cache-u1': { provider: 'github', providerSubject: 'cache-u1', displayName: 'Cache User 1' },
+  });
+  const worker = createApiWorker({ authAdapterFactory: () => testAuth });
+  const authHeaders = (token: string) => ({
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  });
+
+  const user = await signInViaBrowserFlow(worker, env, 'code-cache-u1');
+
+  // Prime hot-path cache with 1st /presence/heartbeat
+  const hb1 = await worker.fetch!(
+    new Request('https://api.elm.local/presence/heartbeat', {
+      method: 'POST',
+      headers: authHeaders(user.token),
+      body: '{}',
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(hb1.status, 200);
+
+  // Delete account from D1 -> sensitive routes (/auth/me, /invites) MUST reject immediately (401)
+  await env.DB.prepare('DELETE FROM accounts WHERE account_id = ?1')
+    .bind(user.account.accountId)
+    .run();
+
+  const meRes = await worker.fetch!(
+    new Request('https://api.elm.local/auth/me', {
+      method: 'GET',
+      headers: authHeaders(user.token),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(meRes.status, 401);
+
+  const invRes = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(user.token),
+      body: JSON.stringify({ friendCode: 'ELM-0000-0000' }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(invRes.status, 401);
+
+  // Hot-path /presence/heartbeat is cached for 60s, then expires and rejects revoked account (401)
+  const hbCached = await worker.fetch!(
+    new Request('https://api.elm.local/presence/heartbeat', {
+      method: 'POST',
+      headers: authHeaders(user.token),
+      body: '{}',
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(hbCached.status, 200);
+
+  const realDateNow = Date.now;
+  Date.now = () => realDateNow() + 61_000;
+  try {
+    const hbExpired = await worker.fetch!(
+      new Request('https://api.elm.local/presence/heartbeat', {
+        method: 'POST',
+        headers: authHeaders(user.token),
+        body: '{}',
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(hbExpired.status, 401);
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  // Device invalidation: mismatched deviceSecret returns 401 DEVICE_SECRET_MISMATCH
+  const devId = 'hardening-device-0000000000000001';
+  const reg1 = await worker.fetch!(
+    new Request('https://api.elm.local/devices/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: devId,
+        deviceSecret: 'secret-one-000000000000000000000000',
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(reg1.status, 200);
+  const regWrongSecret = await worker.fetch!(
+    new Request('https://api.elm.local/devices/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: devId,
+        deviceSecret: 'wrong-secret-0000000000000000000000',
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(regWrongSecret.status, 401);
+});
+
+test('Phase 2 Hardening: globally consistent rate limiting on /devices/register, /invites, and /sessions/signal', async () => {
+  const env = createTestEnv();
+  const testAuth = new TestDoubleAuthProvider({
+    'code-rl-host': { provider: 'github', providerSubject: 'rl-host', displayName: 'RL Host' },
+    'code-rl-v1': { provider: 'github', providerSubject: 'rl-v1', displayName: 'RL V1' },
+    'code-rl-v2': { provider: 'github', providerSubject: 'rl-v2', displayName: 'RL V2' },
+  });
+  const worker = createApiWorker({ authAdapterFactory: () => testAuth });
+  const authHeaders = (token: string) => ({
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  });
+
+  // 1. /devices/register rate limit (25/60s per CF-Connecting-IP), other IPs unaffected
+  for (let i = 0; i < 25; i++) {
+    const r = await worker.fetch!(
+      new Request('https://api.elm.local/devices/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.50' },
+        body: JSON.stringify({
+          deviceId: `rl-device-${String(i).padStart(16, '0')}`,
+          deviceSecret: 'rl-secret-00000000000000000000000000',
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(r.status, 200);
+  }
+  const blockedReg = await worker.fetch!(
+    new Request('https://api.elm.local/devices/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.50' },
+      body: JSON.stringify({
+        deviceId: 'rl-device-overflow-0000000000000',
+        deviceSecret: 'rl-secret-00000000000000000000000000',
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(blockedReg.status, 429);
+  assert.ok(Number(blockedReg.headers.get('Retry-After')) >= 1);
+
+  const otherIpReg = await worker.fetch!(
+    new Request('https://api.elm.local/devices/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.51' },
+      body: JSON.stringify({
+        deviceId: 'rl-device-other-ip-0000000000000',
+        deviceSecret: 'rl-secret-00000000000000000000000000',
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(otherIpReg.status, 200);
+
+  // 2. /invites rate limit (20/60s per accountId)
+  const host = await signInViaBrowserFlow(worker, env, 'code-rl-host');
+  const v1 = await signInViaBrowserFlow(worker, env, 'code-rl-v1');
+  const v2 = await signInViaBrowserFlow(worker, env, 'code-rl-v2');
+  for (const t of [host.token, v1.token, v2.token]) {
+    await worker.fetch!(
+      new Request('https://api.elm.local/presence/connect', {
+        method: 'POST',
+        headers: authHeaders(t),
+      }),
+      env,
+      dummyCtx
+    );
+  }
+  for (let i = 0; i < 20; i++) {
+    await worker.fetch!(
+      new Request('https://api.elm.local/invites', {
+        method: 'POST',
+        headers: authHeaders(v1.token),
+        body: JSON.stringify({ friendCode: host.account.friendCode }),
+      }),
+      env,
+      dummyCtx
+    );
+  }
+  const blockedInv = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(v1.token),
+      body: JSON.stringify({ friendCode: host.account.friendCode }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(blockedInv.status, 429);
+
+  // V2 is unaffected by V1's invite rate limit
+  const v2Inv = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(v2.token),
+      body: JSON.stringify({ friendCode: host.account.friendCode }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(v2Inv.status, 201);
+  const { invite } = (await v2Inv.json()) as { invite: InviteSummary };
+  const accRes = await worker.fetch!(
+    new Request(`https://api.elm.local/invites/${invite.inviteId}/respond`, {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ action: 'accept' }),
+    }),
+    env,
+    dummyCtx
+  );
+  const { session } = (await accRes.json()) as { session: ApprovedSessionSummary };
+
+  // 3. /sessions/signal rate limit (180/60s per session+account), Host unaffected by V2 flood
+  for (let i = 0; i < 180; i++) {
+    const s = await worker.fetch!(
+      new Request('https://api.elm.local/sessions/signal', {
+        method: 'POST',
+        headers: authHeaders(v2.token),
+        body: JSON.stringify({
+          sessionId: session.sessionId,
+          payload: { type: 'ice-candidate', candidate: `c${i}` },
+        }),
+      }),
+      env,
+      dummyCtx
+    );
+    assert.equal(s.status, 200);
+  }
+  const blockedSig = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/signal', {
+      method: 'POST',
+      headers: authHeaders(v2.token),
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        payload: { type: 'ice-candidate', candidate: 'overflow' },
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(blockedSig.status, 429);
+
+  const hostSig = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/signal', {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        payload: { type: 'offer', sdp: 'v=0' },
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(hostSig.status, 200);
+});
+
+test('Phase 2 Hardening: DO Alarm prunes expired invites (>24h) and old terminated sessions (>7d) without touching active sessions', async () => {
+  let nowMs = Date.parse('2026-12-01T00:00:00.000Z');
+  const sqlite = new DatabaseSync(':memory:');
+  const sqlStorage = {
+    exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
+      if (bindings.length === 0) {
+        const trimmed = query.trim();
+        if (/^SELECT\b/i.test(trimmed)) {
+          return { toArray: () => sqlite.prepare(trimmed).all() as T[] };
+        }
+        sqlite.exec(query);
+        return { toArray: () => [] as T[] };
+      }
+      const stmt = sqlite.prepare(query);
+      if (/^\s*SELECT\b/i.test(query)) {
+        return { toArray: () => stmt.all(...(bindings as never[])) as T[] };
+      }
+      stmt.run(...(bindings as never[]));
+      return { toArray: () => [] as T[] };
+    },
+  };
+  let coordinatorInstance: SignalingCoordinator | null = null;
+  const doNamespace = {
+    idFromName() { return {} as DurableObjectId; },
+    get() {
+      return {
+        fetch(input: RequestInfo | URL, init?: RequestInit) {
+          if (!coordinatorInstance) {
+            coordinatorInstance = new SignalingCoordinator(
+              { storage: { sql: sqlStorage } } as unknown as DurableObjectState,
+              {},
+              { now: () => nowMs }
+            );
+          }
+          const req = input instanceof Request ? input : new Request(String(input), init);
+          return coordinatorInstance.fetch(req);
+        },
+      } as unknown as DurableObjectStub;
+    },
+  } as unknown as DurableObjectNamespace;
+  const env: Env = { ...createTestEnv(), SIGNALING_COORDINATOR: doNamespace };
+  const testAuth = new TestDoubleAuthProvider({
+    'code-al-h': { provider: 'github', providerSubject: 'al-h', displayName: 'Alarm Host' },
+    'code-al-g': { provider: 'github', providerSubject: 'al-g', displayName: 'Alarm Guest' },
+  });
+  const worker = createApiWorker({ authAdapterFactory: () => testAuth });
+  const authHeaders = (token: string) => ({
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  });
+
+  const host = await signInViaBrowserFlow(worker, env, 'code-al-h');
+  const guest = await signInViaBrowserFlow(worker, env, 'code-al-g');
+  for (const t of [host.token, guest.token]) {
+    await worker.fetch!(
+      new Request('https://api.elm.local/presence/connect', {
+        method: 'POST',
+        headers: authHeaders(t),
+      }),
+      env,
+      dummyCtx
+    );
+  }
+
+  // Create & end Session 1 at Day 0
+  const inv1 = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(guest.token),
+      body: JSON.stringify({ friendCode: host.account.friendCode }),
+    }),
+    env,
+    dummyCtx
+  );
+  const { invite: i1 } = (await inv1.json()) as { invite: InviteSummary };
+  const acc1 = await worker.fetch!(
+    new Request(`https://api.elm.local/invites/${i1.inviteId}/respond`, {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ action: 'accept' }),
+    }),
+    env,
+    dummyCtx
+  );
+  const { session: s1 } = (await acc1.json()) as { session: ApprovedSessionSummary };
+  await worker.fetch!(
+    new Request('https://api.elm.local/sessions/disconnect', {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ sessionId: s1.sessionId }),
+    }),
+    env,
+    dummyCtx
+  );
+
+  // Advance 8 days, refresh presence, create Active Session 2
+  nowMs += 8 * 24 * 60 * 60 * 1000;
+  for (const t of [host.token, guest.token]) {
+    await worker.fetch!(
+      new Request('https://api.elm.local/presence/connect', {
+        method: 'POST',
+        headers: authHeaders(t),
+      }),
+      env,
+      dummyCtx
+    );
+  }
+  const inv2 = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(guest.token),
+      body: JSON.stringify({ friendCode: host.account.friendCode }),
+    }),
+    env,
+    dummyCtx
+  );
+  const { invite: i2 } = (await inv2.json()) as { invite: InviteSummary };
+  const acc2 = await worker.fetch!(
+    new Request(`https://api.elm.local/invites/${i2.inviteId}/respond`, {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ action: 'accept' }),
+    }),
+    env,
+    dummyCtx
+  );
+  const { session: s2 } = (await acc2.json()) as { session: ApprovedSessionSummary };
+
+  // Invoke DO Alarm directly via coordinator instance
+  await coordinatorInstance!.alarm();
+
+  // Old invite i1 (>24h) & terminated session s1 (>7d) were pruned; active session s2 is untouched!
+  const remainingInvites = sqlite.prepare('SELECT invite_id FROM invites').all() as Array<{ invite_id: string }>;
+  const remainingTerm = sqlite.prepare('SELECT session_id FROM terminated_sessions').all() as Array<{ session_id: string }>;
+  const remainingActive = sqlite.prepare('SELECT session_id FROM active_sessions').all() as Array<{ session_id: string }>;
+  assert.deepEqual(remainingInvites.map((r) => r.invite_id), [i2.inviteId]);
+  assert.equal(remainingTerm.length, 0);
+  assert.deepEqual(remainingActive.map((r) => r.session_id), [s2.sessionId]);
+});
+
 test('11. Live DO schema upgrade backfills legacy 1:1 active_sessions into active_session_viewers preserving Viewer 1 slot', async () => {
   const sqlite = new DatabaseSync(':memory:');
   const nowIso = new Date().toISOString();
@@ -2826,6 +3238,241 @@ test('12. WebSocket targeted signaling forwards targetAccountId and enforces mul
       (JSON.parse(outsiderWs.sent[0]) as { code: string }).code,
       'UNAUTHORIZED_SESSION_PARTICIPANT'
     );
+  } finally {
+    if (origWebSocketPair === undefined) {
+      delete (globalThis as Record<string, unknown>).WebSocketPair;
+    } else {
+      (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
+    }
+  }
+});
+
+test('15. Phase 3 WebSocket Hibernation: acceptWebSocket, hibernation wake-up recovery, session:heartbeat, session:sync, and close cleanup', async () => {
+  // Build a DO state double implementing Cloudflare's WebSocket Hibernation API
+  const backingDb = new DatabaseSync(':memory:');
+  const acceptedSockets = new Map<unknown, Set<string>>();
+
+  class HibernatingMockSocket {
+    public readyState = 1;
+    public sent: string[] = [];
+    public closed = false;
+    private attachment: unknown = null;
+    send(data: string): void {
+      this.sent.push(data);
+    }
+    close(): void {
+      this.readyState = 3;
+      this.closed = true;
+    }
+    serializeAttachment(att: unknown): void {
+      this.attachment = JSON.parse(JSON.stringify(att));
+    }
+    deserializeAttachment(): unknown {
+      return this.attachment;
+    }
+  }
+
+  const hibernatingState = {
+    storage: {
+      sql: {
+        exec<T extends Record<string, SqlStorageValue>>(
+          query: string,
+          ...bindings: SqlStorageValue[]
+        ) {
+          const trimmed = query.trim();
+          const upper = trimmed.toUpperCase();
+          if (
+            upper.startsWith('SELECT') ||
+            upper.startsWith('PRAGMA') ||
+            upper.includes('RETURNING')
+          ) {
+            const stmt = backingDb.prepare(trimmed);
+            const rows = stmt.all(
+              ...(bindings as Array<string | number | bigint | Uint8Array | null>)
+            ) as T[];
+            return {
+              toArray: () => rows,
+            };
+          }
+          if (bindings.length === 0) {
+            backingDb.exec(trimmed);
+          } else {
+            backingDb
+              .prepare(trimmed)
+              .run(
+                ...(bindings as Array<string | number | bigint | Uint8Array | null>)
+              );
+          }
+          return {
+            toArray: () => [] as T[],
+          };
+        },
+      },
+    },
+    acceptWebSocket(ws: unknown, tags: string[] = []): void {
+      acceptedSockets.set(ws, new Set(tags));
+    },
+    getWebSockets(tag?: string): unknown[] {
+      const result: unknown[] = [];
+      for (const [ws, tags] of acceptedSockets.entries()) {
+        if (!tag || tags.has(tag)) {
+          result.push(ws);
+        }
+      }
+      return result;
+    },
+  } as unknown as DurableObjectState;
+
+  const origWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
+  const createdPairs: Array<{
+    client: HibernatingMockSocket;
+    server: HibernatingMockSocket;
+  }> = [];
+  (globalThis as Record<string, unknown>).WebSocketPair = class {
+    constructor() {
+      const client = new HibernatingMockSocket();
+      const server = new HibernatingMockSocket();
+      createdPairs.push({ client, server });
+      return { 0: client, 1: server };
+    }
+  };
+
+  try {
+    let nowMs = 1_700_000_000_000;
+    let coordinator = new SignalingCoordinator(hibernatingState, {}, {
+      now: () => nowMs,
+    });
+
+    const host: AccountProfile = {
+      accountId: 'hib-host',
+      provider: 'github',
+      providerSubject: 'gh-hib-1',
+      displayName: 'Hib Host',
+      friendCode: 'ELM-HIBH-0001',
+      createdAt: new Date(nowMs).toISOString(),
+    };
+    const guest: AccountProfile = {
+      accountId: 'hib-guest',
+      provider: 'github',
+      providerSubject: 'gh-hib-2',
+      displayName: 'Hib Guest',
+      friendCode: 'ELM-HIBG-0002',
+      createdAt: new Date(nowMs).toISOString(),
+    };
+
+    // 1. Upgrade both accounts via Hibernation acceptWebSocket
+    const upgradeReq = (acct: AccountProfile) =>
+      new Request('https://coordinator.internal/internal/ws', {
+        method: 'GET',
+        headers: {
+          Upgrade: 'websocket',
+          'X-Elm-Account-Json': JSON.stringify(acct),
+        },
+      });
+    try {
+      await coordinator.fetch(upgradeReq(host));
+    } catch {
+      // Node's built-in Response rejects status 101; serverSocket is already registered before return
+    }
+    const hostServerWs = createdPairs[0].server;
+
+    try {
+      await coordinator.fetch(upgradeReq(guest));
+    } catch {
+      // Node's built-in Response rejects status 101; serverSocket is already registered before return
+    }
+    const guestServerWs = createdPairs[1].server;
+
+    assert.equal(hibernatingState.getWebSockets(`acct:${host.accountId}`).length, 1);
+    assert.equal(hibernatingState.getWebSockets(`acct:${guest.accountId}`).length, 1);
+
+    // 2. Create & accept invite so an active session exists
+    const invRes = await coordinator.fetch(
+      new Request('https://coordinator.internal/internal/invites/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requester: guest, target: host, intent: 'connect' }),
+      })
+    );
+    const invBody = (await invRes.json()) as { invite: { inviteId: string } };
+    const accRes = await coordinator.fetch(
+      new Request('https://coordinator.internal/internal/invites/respond', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          responder: host,
+          inviteId: invBody.invite.inviteId,
+          action: 'accept',
+        }),
+      })
+    );
+    const accBody = (await accRes.json()) as { session: ApprovedSessionSummary };
+    const sessionId = accBody.session.sessionId;
+
+    // 3. Simulate DO hibernation wake-up: construct a brand-new SignalingCoordinator
+    // with the same hibernatingState (no in-memory maps preserved!)
+    coordinator = new SignalingCoordinator(hibernatingState, {}, {
+      now: () => nowMs + 5_000,
+    });
+    hostServerWs.sent.length = 0;
+    guestServerWs.sent.length = 0;
+
+    // 4. Send WS session:signal after wake-up -> delivered to guest via getWebSockets()
+    await coordinator.webSocketMessage(
+      hostServerWs as unknown as WebSocket,
+      JSON.stringify({
+        type: 'session:signal',
+        sessionId,
+        targetAccountId: guest.accountId,
+        payload: { type: 'offer', sdp: 'v=0-after-hibernation', activeTracks: [] },
+      })
+    );
+    const guestSignalEvt = guestServerWs.sent
+      .map((s) => JSON.parse(s) as { type: string; envelope?: WebRtcSignalEnvelope })
+      .find((e) => e.type === 'session:signal');
+    assert.ok(guestSignalEvt?.envelope);
+    assert.equal(guestSignalEvt.envelope.seq, 1);
+
+    // 5. Missed-event recovery via session:sync (afterSeq: 0)
+    guestServerWs.sent.length = 0;
+    await coordinator.webSocketMessage(
+      guestServerWs as unknown as WebSocket,
+      JSON.stringify({ type: 'session:sync', sessionId, afterSeq: 0 })
+    );
+    const batchEvt = guestServerWs.sent
+      .map((s) => JSON.parse(s) as { type: string; signals?: WebRtcSignalEnvelope[] })
+      .find((e) => e.type === 'session:signals-batch');
+    assert.equal(batchEvt?.signals?.length, 1);
+    assert.equal(batchEvt?.signals?.[0]?.seq, 1);
+
+    // 6. Lightweight presence:ping & session:heartbeat over WS
+    hostServerWs.sent.length = 0;
+    await coordinator.webSocketMessage(
+      hostServerWs as unknown as WebSocket,
+      JSON.stringify({ type: 'presence:ping', lightweight: true })
+    );
+    await coordinator.webSocketMessage(
+      hostServerWs as unknown as WebSocket,
+      JSON.stringify({ type: 'session:heartbeat', sessionId, timestampMs: nowMs + 5_000 })
+    );
+    const sentTypes = hostServerWs.sent.map((s) => (JSON.parse(s) as { type: string }).type);
+    assert.ok(sentTypes.includes('presence:pong'));
+    assert.ok(sentTypes.includes('session:heartbeat-ack'));
+
+    // 7. webSocketClose while in active session preserves session (60s grace)
+    acceptedSockets.delete(guestServerWs);
+    await coordinator.webSocketClose(guestServerWs as unknown as WebSocket, 1006, 'drop', false);
+    const stateAfterDropRes = await coordinator.fetch(
+      new Request('https://coordinator.internal/internal/presence/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: host }),
+      })
+    );
+    const stateAfterDrop = (await stateAfterDropRes.json()) as {
+      snapshot: PresenceStateSnapshot;
+    };
+    assert.equal(stateAfterDrop.snapshot.activeSession?.sessionId, sessionId);
   } finally {
     if (origWebSocketPair === undefined) {
       delete (globalThis as Record<string, unknown>).WebSocketPair;

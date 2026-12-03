@@ -21,6 +21,7 @@ import {
   type SessionViewerSummary,
   type TransportHealthState,
   type VideoQualityTier,
+  type WebRtcSignalEnvelope,
   type WebRtcSignalPayload,
   type WebRtcTrackDescriptor,
 } from '@elm/protocol';
@@ -34,7 +35,9 @@ import { prepareChatMessageForSend } from '../shared/chat-multiline';
 import {
   AdaptiveVideoController,
   LinkRecoveryTracker,
+  SESSION_HTTP_HEARTBEAT_INTERVAL_MS,
   VIDEO_QUALITY_TIERS,
+  computeAdaptiveSignalPollIntervalMs,
   formatNetDiagnosticLog,
   getVideoTierBitrate,
 } from '../shared/network-resilience';
@@ -249,7 +252,8 @@ export class ApprovedWebRtcSessionController {
   private readonly recoveryConfig: NetworkRecoveryConfig;
   private adaptiveVideoTimerId: ReturnType<typeof setInterval> | null = null;
   private lastNetDiagLogPerfMs = 0;
-  private signalPollTimerId: ReturnType<typeof setInterval> | null = null;
+  private lastSessionHttpHeartbeatPerfMs = 0;
+  private signalPollTimerId: ReturnType<typeof setTimeout> | null = null;
 
   private hostAfterSeq = 0;
   private guestAfterSeq = 0;
@@ -571,6 +575,9 @@ export class ApprovedWebRtcSessionController {
   private lastDiagnostics: WebRtcReadabilityDiagnostics | null = null;
   private diagnosticsTimerId: ReturnType<typeof setInterval> | null = null;
   private diagnosticsPollingActive = false;
+  private wsConnected = false;
+  private unsubWsSignals: (() => void) | null = null;
+  private unsubWsEvents: (() => void) | null = null;
 
   constructor(
     session: ApprovedSessionSummary,
@@ -608,6 +615,29 @@ export class ApprovedWebRtcSessionController {
 
     this.mode = options?.mode ?? 'loopback';
     this.localRole = options?.localRole ?? 'host';
+    if (
+      this.mode === 'remote' &&
+      typeof window !== 'undefined' &&
+      typeof window.elmDesktop?.onSessionSignalReceived === 'function'
+    ) {
+      this.unsubWsSignals = window.elmDesktop.onSessionSignalReceived((env) => {
+        void this.handleIncomingSignalEnvelope(env);
+      });
+    }
+    if (
+      this.mode === 'remote' &&
+      typeof window !== 'undefined' &&
+      typeof window.elmDesktop?.onSessionEventReceived === 'function'
+    ) {
+      this.unsubWsEvents = window.elmDesktop.onSessionEventReceived((ev) => {
+        if (this.closed) return;
+        if (ev.type === 'session:ended' && ev.sessionId === this.session.sessionId) {
+          this.handleAuthoritativeRemoteSessionEnded(
+            `Session ended (${ev.reason}).`
+          );
+        }
+      });
+    }
     this.recoveryConfig = {
       heartbeatIntervalMs:
         options?.recoveryConfig?.heartbeatIntervalMs ??
@@ -1307,9 +1337,7 @@ export class ApprovedWebRtcSessionController {
       if (this.closed) return this.getSnapshot();
       if (this.mode === 'remote') {
         if (this.signalPollTimerId === null && !this.closed) {
-          this.signalPollTimerId = setInterval(() => {
-            void this.pumpSignalsOnce();
-          }, 350);
+          this.scheduleNextSignalPoll(0);
         }
         if (this.localRole === 'guest') {
           await this.pumpSignalsOnce();
@@ -1373,6 +1401,77 @@ export class ApprovedWebRtcSessionController {
     return this.connectInFlight;
   }
 
+  private getDesiredSignalPollIntervalMs(): number {
+    const pc = this.localRole === 'host' ? this.pcHost : this.pcGuest;
+    const dc =
+      this.localRole === 'host' ? this.hostDataChannel : this.guestDataChannel;
+    const primaryIce = pc?.iceConnectionState ?? 'new';
+    const primarySettled =
+      (this.localRole === 'host' && this.primaryViewerAccountId === null) ||
+      ((primaryIce === 'connected' || primaryIce === 'completed') &&
+        dc?.readyState === 'open');
+    let allExtraLinksSettled = true;
+    for (const link of this.extraViewerLinks.values()) {
+      if (link.closed) continue;
+      const ice = link.pc.iceConnectionState;
+      const linkSettled =
+        link.livenessArmed &&
+        !link.iceRestartInProgress &&
+        link.recovery.getState() !== 'reconnecting' &&
+        (ice === 'connected' || ice === 'completed') &&
+        link.dc?.readyState === 'open';
+      if (!linkSettled) {
+        allExtraLinksSettled = false;
+        break;
+      }
+    }
+    return computeAdaptiveSignalPollIntervalMs({
+      pumpAgainRequested: this.pumpAgainRequested,
+      hasActiveNegotiation: this.activeNegotiation !== null,
+      iceRestartInProgress: this.iceRestartInProgress,
+      primaryState: this.primaryRecovery.getState(),
+      primarySettled,
+      allExtraLinksSettled,
+      wsConnected: this.wsConnected,
+    });
+  }
+
+  public setWsConnected(connected: boolean): void {
+    const prev = this.wsConnected;
+    this.wsConnected = connected;
+    if (this.closed || this.mode !== 'remote') return;
+    if (!connected && prev) {
+      // WS dropped: immediately resume fast HTTP fallback polling
+      this.triggerImmediateSignalPoll();
+    } else if (connected && !prev && this.signalPollTimerId !== null) {
+      // WS connected: back off HTTP signal polling to safety-net interval
+      this.scheduleNextSignalPoll();
+    }
+  }
+
+  private scheduleNextSignalPoll(delayMs?: number): void {
+    if (this.closed || this.mode !== 'remote') return;
+    if (this.signalPollTimerId !== null) {
+      clearTimeout(this.signalPollTimerId);
+      this.signalPollTimerId = null;
+    }
+    const waitMs = delayMs ?? this.getDesiredSignalPollIntervalMs();
+    this.signalPollTimerId = setTimeout(() => {
+      this.signalPollTimerId = null;
+      if (this.closed) return;
+      void this.pumpSignalsOnce().finally(() => {
+        if (!this.closed && this.mode === 'remote') {
+          this.scheduleNextSignalPoll();
+        }
+      });
+    }, waitMs);
+  }
+
+  private triggerImmediateSignalPoll(): void {
+    if (this.closed || this.mode !== 'remote') return;
+    this.scheduleNextSignalPoll(0);
+  }
+
   /**
    * Starts the bidirectional transport health + heartbeat liveness monitor.
    * Note: A liveness threshold is NEVER a time limit on a connected session;
@@ -1428,6 +1527,15 @@ export class ApprovedWebRtcSessionController {
       (this.mode === 'loopback' || this.localRole === 'guest') &&
       !this.guestHeartbeatSuppressed;
 
+    const shouldSendSessionHttpHeartbeat =
+      this.mode === 'loopback' ||
+      this.lastSessionHttpHeartbeatPerfMs === 0 ||
+      nowPerf - this.lastSessionHttpHeartbeatPerfMs >=
+        SESSION_HTTP_HEARTBEAT_INTERVAL_MS;
+    if (shouldSendSessionHttpHeartbeat && (shouldSendHost || shouldSendGuest)) {
+      this.lastSessionHttpHeartbeatPerfMs = nowPerf;
+    }
+
     if (shouldSendHost) {
       this.lastHostHeartbeatPerfMs = nowPerf;
       const hbFrame = JSON.stringify({
@@ -1464,20 +1572,22 @@ export class ApprovedWebRtcSessionController {
           }
         }
       }
-      void window.elmDesktop
-        .recordSessionHeartbeat({
-          sessionId: this.session.sessionId,
-          callerAccountId: this.session.hostAccountId,
-          timestampMs: nowEpoch,
-        })
-        .then((hbRes) => {
-          if (!this.closed && this.isTerminalSessionEndedError(hbRes)) {
-            this.handleAuthoritativeRemoteSessionEnded(hbRes.errorMessage);
-          }
-        })
-        .catch(() => {
-          // Ignore transient heartbeat IPC/network error; P2P liveness continues
-        });
+      if (shouldSendSessionHttpHeartbeat) {
+        void window.elmDesktop
+          .recordSessionHeartbeat({
+            sessionId: this.session.sessionId,
+            callerAccountId: this.session.hostAccountId,
+            timestampMs: nowEpoch,
+          })
+          .then((hbRes) => {
+            if (!this.closed && this.isTerminalSessionEndedError(hbRes)) {
+              this.handleAuthoritativeRemoteSessionEnded(hbRes.errorMessage);
+            }
+          })
+          .catch(() => {
+            // Ignore transient heartbeat IPC/network error; P2P liveness continues
+          });
+      }
     }
 
     if (shouldSendGuest) {
@@ -1501,22 +1611,24 @@ export class ApprovedWebRtcSessionController {
           // Ignore send failure
         }
       }
-      const guestCallerId =
-        this.mode === 'remote' ? this.localAccountId : this.session.guestAccountId;
-      void window.elmDesktop
-        .recordSessionHeartbeat({
-          sessionId: this.session.sessionId,
-          callerAccountId: guestCallerId,
-          timestampMs: nowEpoch,
-        })
-        .then((hbRes) => {
-          if (!this.closed && this.isTerminalSessionEndedError(hbRes)) {
-            this.handleAuthoritativeRemoteSessionEnded(hbRes.errorMessage);
-          }
-        })
-        .catch(() => {
-          // Ignore transient heartbeat IPC/network error; P2P liveness continues
-        });
+      if (shouldSendSessionHttpHeartbeat) {
+        const guestCallerId =
+          this.mode === 'remote' ? this.localAccountId : this.session.guestAccountId;
+        void window.elmDesktop
+          .recordSessionHeartbeat({
+            sessionId: this.session.sessionId,
+            callerAccountId: guestCallerId,
+            timestampMs: nowEpoch,
+          })
+          .then((hbRes) => {
+            if (!this.closed && this.isTerminalSessionEndedError(hbRes)) {
+              this.handleAuthoritativeRemoteSessionEnded(hbRes.errorMessage);
+            }
+          })
+          .catch(() => {
+            // Ignore transient heartbeat IPC/network error; P2P liveness continues
+          });
+      }
     }
 
     // 1b. Host: independently evaluate recovery state machine for each extra viewer
@@ -1568,6 +1680,7 @@ export class ApprovedWebRtcSessionController {
             link.pc.restartIce();
           }
           void this.renegotiateExtraViewer(link, { iceRestart: true });
+          this.triggerImmediateSignalPoll();
           extraChanged = true;
         }
         if (res.recovered) {
@@ -1708,6 +1821,7 @@ export class ApprovedWebRtcSessionController {
               requestedAt: new Date().toISOString(),
             });
           }
+          this.triggerImmediateSignalPoll();
           this.emitChange();
         }
 
@@ -2252,7 +2366,9 @@ export class ApprovedWebRtcSessionController {
         `[ELM-WEBRTC] signal-send-failed type=${payload.type} sender=${senderAccountId} target=${targetAccountId ?? 'default'} status=${sendRes.status} code=${sendRes.errorCode ?? 'unknown'} msg=${sendRes.errorMessage ?? ''}`
       );
     }
-    await this.pumpSignalsOnce();
+    if (!this.wsConnected || this.mode !== 'remote') {
+      await this.pumpSignalsOnce();
+    }
   }
 
   private async broadcastHostSignalToAllViewers(
@@ -2308,9 +2424,7 @@ export class ApprovedWebRtcSessionController {
           if (guestPoll.ok && guestPoll.data) {
             for (const env of guestPoll.data.signals) {
               if (this.closed) return;
-              if (env.seq <= this.guestAfterSeq) continue;
-              this.guestAfterSeq = env.seq;
-              await this.handleSignalForGuest(env.payload);
+              await this.handleIncomingSignalEnvelope(env, 'guest');
             }
           }
         }
@@ -2330,22 +2444,44 @@ export class ApprovedWebRtcSessionController {
           if (hostPoll.ok && hostPoll.data) {
             for (const env of hostPoll.data.signals) {
               if (this.closed) return;
-              if (env.seq <= this.hostAfterSeq) continue;
-              this.hostAfterSeq = env.seq;
-              if (this.extraViewerLinks.has(env.senderAccountId)) {
-                await this.handleSignalForExtraViewer(
-                  env.senderAccountId,
-                  env.payload
-                );
-              } else {
-                await this.handleSignalForHost(env.payload);
-              }
+              await this.handleIncomingSignalEnvelope(env, 'host');
             }
           }
         }
       } while (this.pumpAgainRequested && !this.closed);
     } finally {
       this.isPumpingSignals = false;
+    }
+  }
+
+  private async handleIncomingSignalEnvelope(
+    env: WebRtcSignalEnvelope,
+    polledRole?: 'host' | 'guest'
+  ): Promise<void> {
+    if (this.closed) return;
+    if (env.sessionId && env.sessionId !== this.session.sessionId) return;
+    const isGuestTarget =
+      polledRole === 'guest' ||
+      (polledRole === undefined &&
+        env.targetAccountId !== this.session.hostAccountId);
+    if ((this.mode === 'loopback' || this.localRole === 'guest') && isGuestTarget) {
+      if (env.seq <= this.guestAfterSeq) return;
+      this.guestAfterSeq = env.seq;
+      await this.handleSignalForGuest(env.payload);
+      return;
+    }
+    const isHostTarget =
+      polledRole === 'host' ||
+      (polledRole === undefined &&
+        env.targetAccountId === this.session.hostAccountId);
+    if ((this.mode === 'loopback' || this.localRole === 'host') && isHostTarget) {
+      if (env.seq <= this.hostAfterSeq) return;
+      this.hostAfterSeq = env.seq;
+      if (this.extraViewerLinks.has(env.senderAccountId)) {
+        await this.handleSignalForExtraViewer(env.senderAccountId, env.payload);
+      } else {
+        await this.handleSignalForHost(env.payload);
+      }
     }
   }
 
@@ -4482,6 +4618,7 @@ export class ApprovedWebRtcSessionController {
     }
 
     // 3. Add newly joined viewers into extraViewerLinks
+    let addedViewer = false;
     for (const viewer of currentViewers) {
       if (
         viewer.accountId !== this.primaryViewerAccountId &&
@@ -4491,7 +4628,11 @@ export class ApprovedWebRtcSessionController {
           `[ELM-WEBRTC] syncSessionViewers adding extra viewer=${viewer.accountId} (${viewer.friendCode}) slot=${viewer.colorSlot}`
         );
         this.addExtraViewerLink(viewer);
+        addedViewer = true;
       }
+    }
+    if (addedViewer) {
+      this.triggerImmediateSignalPoll();
     }
 
     this.emitChange();
@@ -5495,6 +5636,10 @@ export class ApprovedWebRtcSessionController {
 
     const startPerf = options?.detectionStartedAtMs ?? performance.now();
     this.closed = true;
+    this.unsubWsSignals?.();
+    this.unsubWsSignals = null;
+    this.unsubWsEvents?.();
+    this.unsubWsEvents = null;
     this.primaryRecovery.markEnded();
     this.stopLivenessMonitor();
     if (this.diagnosticsTimerId) {
@@ -5596,7 +5741,7 @@ export class ApprovedWebRtcSessionController {
     }
     this.iceRestartInProgress = false;
     if (this.signalPollTimerId !== null) {
-      clearInterval(this.signalPollTimerId);
+      clearTimeout(this.signalPollTimerId);
       this.signalPollTimerId = null;
     }
     try {

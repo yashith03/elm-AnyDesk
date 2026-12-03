@@ -452,6 +452,8 @@ export function installBrowserPreviewBridgeIfNeeded(): void {
       errorCode: 'UNAUTHORIZED_SESSION_PARTICIPANT',
       errorMessage: 'No active session.',
     }),
+    onSessionSignalReceived: () => () => {},
+    onSessionEventReceived: () => () => {},
     getVolatileSessionUiState: async () => volatileState,
     syncVolatileSessionUiState: async () => volatileState,
     sendChatFromChatWindow: async () => ({ queued: false }),

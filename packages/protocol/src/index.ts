@@ -581,9 +581,49 @@ export type CoordinatorServerEvent =
       readonly receipt?: SessionTeardownReceipt;
     }
   | {
+      readonly type: 'presence:pong';
+      readonly serverTime: string;
+    }
+  | {
+      readonly type: 'session:signals-batch';
+      readonly sessionId: string;
+      readonly signals: readonly WebRtcSignalEnvelope[];
+    }
+  | {
+      readonly type: 'session:heartbeat-ack';
+      readonly sessionId: string;
+      readonly heartbeatAtMs: number;
+    }
+  | {
       readonly type: 'error';
       readonly code: ProtocolErrorCode;
       readonly message: string;
+    };
+
+/**
+ * WebSocket / Client-to-Server real-time messages sent to SignalingCoordinator DO.
+ */
+export type CoordinatorClientEvent =
+  | {
+      readonly type: 'presence:ping';
+      readonly lightweight?: boolean;
+    }
+  | {
+      readonly type: 'session:heartbeat';
+      readonly sessionId: string;
+      readonly timestampMs?: number;
+    }
+  | {
+      readonly type: 'session:sync';
+      readonly sessionId: string;
+      readonly afterSeq: number;
+    }
+  | {
+      readonly type: 'session:signal';
+      readonly sessionId: string;
+      readonly friendCode?: string;
+      readonly targetAccountId?: string;
+      readonly payload: WebRtcSignalPayload;
     };
 
 /**
