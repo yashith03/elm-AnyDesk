@@ -308,6 +308,36 @@ export class SignalingCoordinator implements DurableObject {
       }
     }
 
+    // Backfill pre-existing 1:1 active_sessions rows into active_session_viewers
+    // so live Worker upgrades preserve Viewer 1 in slot 1 without overwriting
+    // sessions that already have viewer rows.
+    sql.exec(`
+      INSERT OR IGNORE INTO active_session_viewers (
+        session_id,
+        viewer_account_id,
+        viewer_friend_code,
+        viewer_display_name,
+        color_slot,
+        joined_at,
+        last_heartbeat_at
+      )
+      SELECT
+        s.session_id,
+        s.guest_account_id,
+        s.guest_friend_code,
+        s.guest_display_name,
+        1,
+        s.created_at,
+        s.last_guest_heartbeat_at
+      FROM active_sessions s
+      WHERE s.guest_account_id IS NOT NULL
+        AND s.guest_account_id != ''
+        AND NOT EXISTS (
+          SELECT 1 FROM active_session_viewers v
+          WHERE v.session_id = s.session_id
+        )
+    `);
+
     this.schemaInitialized = true;
   }
 
@@ -1209,6 +1239,7 @@ export class SignalingCoordinator implements DurableObject {
           type?: string;
           sessionId?: string;
           friendCode?: string;
+          targetAccountId?: string;
           payload?: WebRtcSignalPayload;
         };
 
@@ -1246,11 +1277,21 @@ export class SignalingCoordinator implements DurableObject {
           }
 
           if (parsed.payload && typeof parsed.payload.type === 'string') {
-            this.recordAndDeliverSignal(
+            const delivered = this.recordAndDeliverSignal(
               check.session,
               account.accountId,
-              parsed.payload
+              parsed.payload,
+              parsed.targetAccountId
             );
+            if ('error' in delivered) {
+              serverSocket.send(
+                JSON.stringify({
+                  type: 'error',
+                  code: delivered.error,
+                  message: delivered.message,
+                } satisfies CoordinatorServerEvent)
+              );
+            }
           }
         }
       } catch {

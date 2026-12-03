@@ -2331,122 +2331,507 @@ test('10. Multi-viewer sessions (max 4 viewers), targeted signaling, 1:1 vs mult
 });
 
 test('Network Resilience: active-session 60s presence grace, heartbeat presence refresh, and ice-restart-request admission', async () => {
-  const { env, cleanup } = createTestEnv();
-  try {
-    const host = await registerDevice(env, 'Resilience Host', 'host-res@example.com');
-    const guest = await registerDevice(env, 'Resilience Guest', 'guest-res@example.com');
+  const env = createTestEnv();
+  const testAuth = new TestDoubleAuthProvider({
+    'code-res-host': { provider: 'github', providerSubject: 'res-host-1', displayName: 'Resilience Host' },
+    'code-res-guest': { provider: 'github', providerSubject: 'res-guest-1', displayName: 'Resilience Guest' },
+  });
+  const worker = createApiWorker({ authAdapterFactory: () => testAuth });
+  const authHeaders = (token: string) => ({
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  });
 
-    await connectPresence(env, host.token);
-    await connectPresence(env, guest.token);
+  const host = await signInViaBrowserFlow(worker, env, 'code-res-host');
+  const guest = await signInViaBrowserFlow(worker, env, 'code-res-guest');
 
-    // Establish active session
-    const invRes = await worker.fetch!(
-      new Request('https://api.elm.local/invites', {
+  for (const token of [host.token, guest.token]) {
+    const connRes = await worker.fetch!(
+      new Request('https://api.elm.local/presence/connect', {
         method: 'POST',
-        headers: authHeaders(guest.token),
-        body: JSON.stringify({ friendCode: host.account.friendCode }),
+        headers: authHeaders(token),
       }),
       env,
       dummyCtx
     );
-    assert.equal(invRes.status, 201);
-    const { invite } = (await invRes.json()) as { invite: InviteSummary };
+    assert.equal(connRes.status, 200);
+  }
 
-    const accRes = await worker.fetch!(
-      new Request(`https://api.elm.local/invites/${invite.inviteId}/respond`, {
-        method: 'POST',
+  // Establish active session
+  const invRes = await worker.fetch!(
+    new Request('https://api.elm.local/invites', {
+      method: 'POST',
+      headers: authHeaders(guest.token),
+      body: JSON.stringify({ friendCode: host.account.friendCode }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(invRes.status, 201);
+  const { invite } = (await invRes.json()) as { invite: InviteSummary };
+
+  const accRes = await worker.fetch!(
+    new Request(`https://api.elm.local/invites/${invite.inviteId}/respond`, {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({
+        action: 'accept',
+        mediaSelection: { screenVideo: true, microphoneAudio: false, deviceAudio: false },
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(accRes.status, 200);
+  const { session } = (await accRes.json()) as { session: ApprovedSessionSummary };
+
+  // 1. Guest sends ice-restart-request -> admitted (200) and queued for Host
+  const restartReqRes = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/signal', {
+      method: 'POST',
+      headers: authHeaders(guest.token),
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        payload: {
+          type: 'ice-restart-request',
+          reason: 'liveness_recovery',
+          requestedAt: new Date().toISOString(),
+        },
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(restartReqRes.status, 200);
+
+  const hostPollRes = await worker.fetch!(
+    new Request(
+      `https://api.elm.local/sessions/signals?sessionId=${session.sessionId}&afterSeq=0`,
+      {
+        method: 'GET',
         headers: authHeaders(host.token),
-        body: JSON.stringify({
-          action: 'accept',
-          hostMediaSelection: { screenVideo: true, microphoneAudio: false, deviceAudio: false },
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(accRes.status, 200);
-    const { session } = (await accRes.json()) as { session: ApprovedSessionSummary };
+      }
+    ),
+    env,
+    dummyCtx
+  );
+  assert.equal(hostPollRes.status, 200);
+  const { signals } = (await hostPollRes.json()) as {
+    signals: WebRtcSignalEnvelope[];
+  };
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].payload.type, 'ice-restart-request');
 
-    // 1. Guest sends ice-restart-request -> admitted (200) and queued for Host
-    const restartReqRes = await worker.fetch!(
-      new Request('https://api.elm.local/sessions/signal', {
-        method: 'POST',
-        headers: authHeaders(guest.token),
-        body: JSON.stringify({
-          sessionId: session.sessionId,
-          payload: {
-            type: 'ice-restart-request',
-            reason: 'liveness_recovery',
-            requestedAt: new Date().toISOString(),
-          },
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(restartReqRes.status, 200);
+  // 2. Heartbeat keeps active session alive and refreshes presence
+  const hbRes = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/heartbeat', {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ sessionId: session.sessionId }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(hbRes.status, 200);
 
-    const hostPollRes = await worker.fetch!(
-      new Request(
-        `https://api.elm.local/sessions/signals?sessionId=${session.sessionId}&afterSeq=0`,
-        {
-          method: 'GET',
-          headers: authHeaders(host.token),
+  // 3. Explicit disconnect ends session immediately; subsequent ice-restart-request returns 409 SESSION_ALREADY_ENDED
+  const endRes = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/disconnect', {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({ sessionId: session.sessionId }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(endRes.status, 200);
+
+  const staleRestart = await worker.fetch!(
+    new Request('https://api.elm.local/sessions/signal', {
+      method: 'POST',
+      headers: authHeaders(guest.token),
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        payload: { type: 'ice-restart-request', reason: 'stale' },
+      }),
+    }),
+    env,
+    dummyCtx
+  );
+  assert.equal(staleRestart.status, 409);
+  assert.equal(
+    ((await staleRestart.json()) as { error: string }).error,
+    'SESSION_ALREADY_ENDED'
+  );
+});
+
+test('11. Live DO schema upgrade backfills legacy 1:1 active_sessions into active_session_viewers preserving Viewer 1 slot', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  const nowIso = new Date().toISOString();
+
+  // Simulate pre-multi-viewer Durable Object SQLite schema (no active_session_viewers table, no new columns)
+  sqlite.exec(`
+    CREATE TABLE presence_sessions (
+      account_id TEXT PRIMARY KEY,
+      friend_code TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      connected_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE invites (
+      invite_id TEXT PRIMARY KEY,
+      requester_account_id TEXT NOT NULL,
+      requester_friend_code TEXT NOT NULL,
+      requester_display_name TEXT NOT NULL,
+      target_account_id TEXT NOT NULL,
+      target_friend_code TEXT NOT NULL,
+      target_display_name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+    CREATE TABLE active_sessions (
+      session_id TEXT PRIMARY KEY,
+      invite_id TEXT NOT NULL UNIQUE,
+      host_account_id TEXT NOT NULL UNIQUE,
+      host_friend_code TEXT NOT NULL,
+      host_display_name TEXT NOT NULL,
+      guest_account_id TEXT NOT NULL UNIQUE,
+      guest_friend_code TEXT NOT NULL,
+      guest_display_name TEXT NOT NULL,
+      host_media_selection_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      last_host_heartbeat_at TEXT NOT NULL,
+      last_guest_heartbeat_at TEXT NOT NULL
+    );
+    CREATE TABLE terminated_sessions (
+      session_id TEXT PRIMARY KEY,
+      invite_id TEXT NOT NULL,
+      host_account_id TEXT NOT NULL,
+      guest_account_id TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      sub_reason TEXT NOT NULL,
+      initiated_by_account_id TEXT,
+      terminated_at TEXT NOT NULL,
+      duplicate_call_count INTEGER NOT NULL DEFAULT 0,
+      detection_time_ms INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE session_signals (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      signal_id TEXT NOT NULL UNIQUE,
+      session_id TEXT NOT NULL,
+      sender_account_id TEXT NOT NULL,
+      target_account_id TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const hostProfile: AccountProfile = {
+    accountId: 'acc-legacy-host',
+    provider: 'github',
+    displayName: 'Legacy Host',
+    friendCode: 'ELM-LGHS-0001',
+    createdAt: nowIso,
+  };
+  const v1Profile: AccountProfile = {
+    accountId: 'acc-legacy-v1',
+    provider: 'github',
+    displayName: 'Legacy Viewer 1',
+    friendCode: 'ELM-LGV1-0002',
+    createdAt: nowIso,
+  };
+  const v2Profile: AccountProfile = {
+    accountId: 'acc-legacy-v2',
+    provider: 'github',
+    displayName: 'Legacy Viewer 2',
+    friendCode: 'ELM-LGV2-0003',
+    createdAt: nowIso,
+  };
+
+  for (const p of [hostProfile, v1Profile, v2Profile]) {
+    sqlite
+      .prepare(
+        `INSERT INTO presence_sessions (account_id, friend_code, display_name, connected_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(p.accountId, p.friendCode, p.displayName, nowIso, nowIso);
+  }
+
+  sqlite
+    .prepare(
+      `INSERT INTO active_sessions (
+        session_id, invite_id, host_account_id, host_friend_code, host_display_name,
+        guest_account_id, guest_friend_code, guest_display_name,
+        host_media_selection_json, created_at, last_host_heartbeat_at, last_guest_heartbeat_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      'sess-legacy-1to1',
+      'inv-legacy-1',
+      hostProfile.accountId,
+      hostProfile.friendCode,
+      hostProfile.displayName,
+      v1Profile.accountId,
+      v1Profile.friendCode,
+      v1Profile.displayName,
+      JSON.stringify({ screenVideo: true, microphoneAudio: false, deviceAudio: false }),
+      nowIso,
+      nowIso,
+      nowIso
+    );
+
+  const sqlStorage = {
+    exec<T extends Record<string, SqlStorageValue>>(
+      query: string,
+      ...bindings: unknown[]
+    ) {
+      if (bindings.length === 0) {
+        const trimmed = query.trim();
+        if (/^SELECT\b/i.test(trimmed)) {
+          return { toArray: () => sqlite.prepare(trimmed).all() as T[] };
         }
-      ),
-      env,
-      dummyCtx
-    );
-    assert.equal(hostPollRes.status, 200);
-    const { signals } = (await hostPollRes.json()) as {
-      signals: WebRtcSignalEnvelope[];
+        sqlite.exec(query);
+        return { toArray: () => [] as T[] };
+      }
+      const stmt = sqlite.prepare(query);
+      if (/^\s*SELECT\b/i.test(query)) {
+        return { toArray: () => stmt.all(...(bindings as never[])) as T[] };
+      }
+      stmt.run(...(bindings as never[]));
+      return { toArray: () => [] as T[] };
+    },
+  };
+
+  const coordinator = new SignalingCoordinator(
+    { storage: { sql: sqlStorage } } as unknown as DurableObjectState,
+    {}
+  );
+
+  // Trigger schema upgrade via Viewer 2 connecting to the already-active legacy Host
+  const v2InviteRes = await coordinator.fetch(
+    new Request('https://coordinator.internal/internal/invites/create', {
+      method: 'POST',
+      body: JSON.stringify({
+        requester: v2Profile,
+        target: hostProfile,
+        intent: 'connect',
+      }),
+    })
+  );
+  assert.equal(v2InviteRes.status, 201);
+  const { invite: v2Invite } = (await v2InviteRes.json()) as { invite: InviteSummary };
+
+  const acceptRes = await coordinator.fetch(
+    new Request('https://coordinator.internal/internal/invites/respond', {
+      method: 'POST',
+      body: JSON.stringify({
+        responder: hostProfile,
+        inviteId: v2Invite.inviteId,
+        action: 'accept',
+      }),
+    })
+  );
+  assert.equal(acceptRes.status, 200);
+  const { session } = (await acceptRes.json()) as { session: ApprovedSessionSummary };
+  assert.equal(session.sessionId, 'sess-legacy-1to1');
+  assert.equal(session.viewers?.length, 2);
+  const slot1 = session.viewers?.find((v) => v.accountId === v1Profile.accountId);
+  const slot2 = session.viewers?.find((v) => v.accountId === v2Profile.accountId);
+  assert.equal(slot1?.colorSlot, 1);
+  assert.equal(slot2?.colorSlot, 2);
+
+  // Attempting to Connect to Viewer 1 (non-Host) must be rejected with CANNOT_JOIN_VIEWER_SESSION
+  const v3Profile: AccountProfile = {
+    accountId: 'acc-legacy-v3',
+    provider: 'github',
+    displayName: 'Legacy Viewer 3',
+    friendCode: 'ELM-LGV3-0004',
+    createdAt: nowIso,
+  };
+  const joinViewerRes = await coordinator.fetch(
+    new Request('https://coordinator.internal/internal/invites/create', {
+      method: 'POST',
+      body: JSON.stringify({
+        requester: v3Profile,
+        target: v1Profile,
+        intent: 'connect',
+      }),
+    })
+  );
+  assert.equal(joinViewerRes.status, 409);
+  assert.equal(
+    ((await joinViewerRes.json()) as { error: string }).error,
+    'CANNOT_JOIN_VIEWER_SESSION'
+  );
+});
+
+test('12. WebSocket targeted signaling forwards targetAccountId and enforces multi-viewer authorization gates', async () => {
+  type WsListener = (ev: { data?: unknown }) => void;
+  class FakeWs {
+    public sent: string[] = [];
+    public listeners = new Map<string, WsListener[]>();
+    public peer?: FakeWs;
+    accept(): void {}
+    addEventListener(type: string, fn: WsListener): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    send(data: string): void {
+      this.sent.push(data);
+    }
+    emitFromClient(data: unknown): void {
+      for (const fn of this.listeners.get('message') ?? []) {
+        fn({ data: typeof data === 'string' ? data : JSON.stringify(data) });
+      }
+    }
+  }
+
+  const createdServerSockets: FakeWs[] = [];
+  const origWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
+  (globalThis as Record<string, unknown>).WebSocketPair = class {
+    0: FakeWs;
+    1: FakeWs;
+    constructor() {
+      const client = new FakeWs();
+      const server = new FakeWs();
+      client.peer = server;
+      server.peer = client;
+      this[0] = client;
+      this[1] = server;
+      createdServerSockets.push(server);
+    }
+  };
+
+  try {
+    const ns = createSqliteCoordinatorNamespace();
+    const stub = ns.get(ns.idFromName('ws-multi-viewer'));
+    const nowIso = new Date().toISOString();
+    const mk = (id: string, code: string, name: string): AccountProfile => ({
+      accountId: id,
+      provider: 'github',
+      displayName: name,
+      friendCode: code,
+      createdAt: nowIso,
+    });
+    const host = mk('ws-host', 'ELM-WSHS-0001', 'WS Host');
+    const v1 = mk('ws-v1', 'ELM-WSV1-0002', 'WS Viewer 1');
+    const v2 = mk('ws-v2', 'ELM-WSV2-0003', 'WS Viewer 2');
+    const outsider = mk('ws-out', 'ELM-WSOT-0004', 'WS Outsider');
+
+    const connectWs = async (account: AccountProfile): Promise<FakeWs> => {
+      const idxBefore = createdServerSockets.length;
+      const req = new Request('https://coordinator.internal/internal/ws', {
+        method: 'GET',
+        headers: {
+          Upgrade: 'websocket',
+          'X-Elm-Account-Json': JSON.stringify(account),
+        },
+      });
+      // Our test stub calls coordinator.fetch; ignore Response(null, {status:101}) in Node by catching status range error
+      try {
+        await stub.fetch(req);
+      } catch {
+        // Node's built-in Response rejects status 101; serverSocket is already registered before return
+      }
+      assert.ok(createdServerSockets.length > idxBefore);
+      return createdServerSockets[createdServerSockets.length - 1];
     };
-    assert.equal(signals.length, 1);
-    assert.equal(signals[0].payload.type, 'ice-restart-request');
 
-    // 2. Heartbeat keeps active session alive and refreshes presence
-    const hbRes = await worker.fetch!(
-      new Request('https://api.elm.local/sessions/heartbeat', {
-        method: 'POST',
-        headers: authHeaders(host.token),
-        body: JSON.stringify({ sessionId: session.sessionId }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(hbRes.status, 200);
+    const hostWs = await connectWs(host);
+    const v1Ws = await connectWs(v1);
+    const v2Ws = await connectWs(v2);
+    const outsiderWs = await connectWs(outsider);
 
-    // 3. Explicit disconnect ends session immediately; subsequent ice-restart-request returns 409 SESSION_ALREADY_ENDED
-    const endRes = await worker.fetch!(
-      new Request('https://api.elm.local/sessions/disconnect', {
-        method: 'POST',
-        headers: authHeaders(host.token),
-        body: JSON.stringify({ sessionId: session.sessionId }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(endRes.status, 200);
+    const joinViewer = async (viewer: AccountProfile): Promise<ApprovedSessionSummary> => {
+      const invRes = await stub.fetch(
+        new Request('https://coordinator.internal/internal/invites/create', {
+          method: 'POST',
+          body: JSON.stringify({ requester: viewer, target: host, intent: 'connect' }),
+        })
+      );
+      assert.equal(invRes.status, 201);
+      const { invite } = (await invRes.json()) as { invite: InviteSummary };
+      const accRes = await stub.fetch(
+        new Request('https://coordinator.internal/internal/invites/respond', {
+          method: 'POST',
+          body: JSON.stringify({ responder: host, inviteId: invite.inviteId, action: 'accept' }),
+        })
+      );
+      assert.equal(accRes.status, 200);
+      return ((await accRes.json()) as { session: ApprovedSessionSummary }).session;
+    };
 
-    const staleRestart = await worker.fetch!(
-      new Request('https://api.elm.local/sessions/signal', {
-        method: 'POST',
-        headers: authHeaders(guest.token),
-        body: JSON.stringify({
-          sessionId: session.sessionId,
-          payload: { type: 'ice-restart-request', reason: 'stale' },
-        }),
-      }),
-      env,
-      dummyCtx
-    );
-    assert.equal(staleRestart.status, 409);
+    await joinViewer(v1);
+    const multiSession = await joinViewer(v2);
+    assert.equal(multiSession.viewers?.length, 2);
+
+    // Clear prior presence/invite frames
+    hostWs.sent.length = 0;
+    v1Ws.sent.length = 0;
+    v2Ws.sent.length = 0;
+    outsiderWs.sent.length = 0;
+
+    // 1. Targeted WS signal from Host -> Viewer 2 delivers ONLY to Viewer 2
+    hostWs.emitFromClient({
+      type: 'session:signal',
+      sessionId: multiSession.sessionId,
+      targetAccountId: v2.accountId,
+      payload: { type: 'offer', sdp: 'v=0-ws-for-v2', activeTracks: [] },
+    });
+    assert.equal(v1Ws.sent.length, 0);
+    assert.equal(v2Ws.sent.length, 1);
+    const v2Event = JSON.parse(v2Ws.sent[0]) as {
+      type: string;
+      envelope: WebRtcSignalEnvelope;
+    };
+    assert.equal(v2Event.type, 'session:signal');
+    assert.equal(v2Event.envelope.targetAccountId, v2.accountId);
+
+    // 2. Host omitting targetAccountId in multi-viewer WS signal receives INVALID_SIGNAL_PAYLOAD error
+    hostWs.emitFromClient({
+      type: 'session:signal',
+      sessionId: multiSession.sessionId,
+      payload: { type: 'offer', sdp: 'v=0-missing-target', activeTracks: [] },
+    });
+    assert.equal(hostWs.sent.length, 1);
     assert.equal(
-      ((await staleRestart.json()) as { error: string }).error,
-      'SESSION_ALREADY_ENDED'
+      (JSON.parse(hostWs.sent[0]) as { code: string }).code,
+      'INVALID_SIGNAL_PAYLOAD'
+    );
+
+    // 3. Host targeting an outsider receives UNAUTHORIZED_SESSION_PARTICIPANT
+    hostWs.sent.length = 0;
+    hostWs.emitFromClient({
+      type: 'session:signal',
+      sessionId: multiSession.sessionId,
+      targetAccountId: outsider.accountId,
+      payload: { type: 'offer', sdp: 'v=0-outsider', activeTracks: [] },
+    });
+    assert.equal(hostWs.sent.length, 1);
+    assert.equal(
+      (JSON.parse(hostWs.sent[0]) as { code: string }).code,
+      'UNAUTHORIZED_SESSION_PARTICIPANT'
+    );
+
+    // 4. Outsider knowing Host's Friend Code cannot signal the approved session
+    outsiderWs.emitFromClient({
+      type: 'session:signal',
+      friendCode: host.friendCode,
+      payload: { type: 'offer', sdp: 'v=0-hijack', activeTracks: [] },
+    });
+    assert.equal(outsiderWs.sent.length, 1);
+    assert.equal(
+      (JSON.parse(outsiderWs.sent[0]) as { code: string }).code,
+      'UNAUTHORIZED_SESSION_PARTICIPANT'
     );
   } finally {
-    cleanup();
+    if (origWebSocketPair === undefined) {
+      delete (globalThis as Record<string, unknown>).WebSocketPair;
+    } else {
+      (globalThis as Record<string, unknown>).WebSocketPair = origWebSocketPair;
+    }
   }
 });
 

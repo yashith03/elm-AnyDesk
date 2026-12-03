@@ -11,6 +11,8 @@ import React, {
 } from 'react';
 import {
   buildBackgroundRgba,
+  resolveNearestScriptFontSizeOption,
+  SCRIPT_FONT_SIZE_OPTIONS,
   type FloatingPanelAppearance,
 } from '../shared/floating-panel';
 import {
@@ -41,6 +43,20 @@ export function ScriptPopupWindow(props: {
   const [draftTitle, setDraftTitle] = useState('');
   const [draftContent, setDraftContent] = useState('');
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [scriptFontSizePx, setScriptFontSizePx] = useState<number>(
+    appearance.scriptTextSizePx
+  );
+
+  useEffect(() => {
+    setScriptFontSizePx(appearance.scriptTextSizePx);
+  }, [appearance.scriptTextSizePx]);
+
+  const handleFontSizeChange = (nextPx: number) => {
+    setScriptFontSizePx(nextPx);
+    void window.elmDesktop.setFloatingAppearance({
+      scriptTextSizePx: nextPx,
+    });
+  };
 
   const [progress, setProgress] = useState<SlideProgressState>({
     activeIndex: -1,
@@ -211,7 +227,7 @@ export function ScriptPopupWindow(props: {
     editing,
     activeScript?.id,
     activeScript?.content,
-    appearance.scriptTextSizePx,
+    scriptFontSizePx,
     parsedSlides.sections.length,
     measureAndSyncProgress,
   ]);
@@ -501,6 +517,19 @@ export function ScriptPopupWindow(props: {
           )}
           {!editing ? (
             <>
+              <select
+                className="script-font-size-select"
+                data-testid="script-font-size-select"
+                aria-label="Script font size"
+                value={resolveNearestScriptFontSizeOption(scriptFontSizePx)}
+                onChange={(e) => handleFontSizeChange(Number(e.target.value))}
+              >
+                {SCRIPT_FONT_SIZE_OPTIONS.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 data-testid="script-reset-btn"
@@ -656,7 +685,7 @@ export function ScriptPopupWindow(props: {
               className="code-input script-editor-textarea"
               aria-label="Script content"
               placeholder="Paste or type your script here... Use lines like 'Slide 1: Intro' for slide navigation."
-              style={{ fontSize: `${Math.min(appearance.scriptTextSizePx, 24)}px` }}
+              style={{ fontSize: `${Math.min(scriptFontSizePx, 24)}px` }}
               value={draftContent}
               onChange={(e) => setDraftContent(e.target.value)}
               autoFocus
@@ -691,7 +720,7 @@ export function ScriptPopupWindow(props: {
             ref={readerRef}
             data-testid="script-reader"
             className="script-reader"
-            style={{ fontSize: `${appearance.scriptTextSizePx}px` }}
+            style={{ fontSize: `${scriptFontSizePx}px` }}
             onScroll={() => syncProgressOnly()}
           >
             {parsedSlides.sections.length > 0 ? (

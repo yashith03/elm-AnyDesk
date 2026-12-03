@@ -2554,6 +2554,20 @@ select:focus-visible,
   font-size: 0.8rem;
 }
 
+.script-font-size-select {
+  width: 56px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
 .script-compact-btn {
   padding: 4px 9px;
   font-size: 0.78rem;

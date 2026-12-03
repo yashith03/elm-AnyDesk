@@ -1354,16 +1354,16 @@ try {
     'Chat input visible on Viewer A and Host B popup',
     async () =>
       (await cdpA.eval<boolean>(
-        `Boolean(document.querySelector('[data-testid="floating-panel-chat"] input[type="text"]'))`
+        `Boolean(document.querySelector('[data-testid="floating-panel-chat"] textarea'))`
       )) &&
       (await hostChatCdp.eval<boolean>(
-        `Boolean(document.querySelector('[data-testid="floating-panel-chat"] input[type="text"]'))`
+        `Boolean(document.querySelector('[data-testid="floating-panel-chat"] textarea'))`
       )),
     8_000
   );
 
   await cdpA.setInputValue(
-    '[data-testid="floating-panel-chat"] input[type="text"]',
+    '[data-testid="floating-panel-chat"] textarea',
     msgAtoB
   );
   await cdpA.click('[data-testid="floating-panel-chat"] button[type="submit"]');
@@ -1388,7 +1388,7 @@ try {
   );
 
   await hostChatCdp.setInputValue(
-    '[data-testid="floating-panel-chat"] input[type="text"]',
+    '[data-testid="floating-panel-chat"] textarea',
     msgBtoA
   );
   await hostChatCdp.click('[data-testid="floating-panel-chat"] button[type="submit"]');

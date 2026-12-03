@@ -3114,6 +3114,21 @@ export function App(): React.ReactElement {
         </div>
       </section>
 
+      {presenceRuntime.backendCompatibility?.checked &&
+        !presenceRuntime.backendCompatibility.compatible &&
+        presenceRuntime.backendCompatibility.message && (
+          <section
+            className="card card-error"
+            role="alert"
+            data-testid="backend-compatibility-warning"
+          >
+            <div className="alert-header">
+              <strong>Outdated Backend API Detected</strong>
+            </div>
+            <p>{presenceRuntime.backendCompatibility.message}</p>
+          </section>
+        )}
+
       {errorMessage && (
         <section className="card card-error">
           <div className="alert-header">
@@ -4329,7 +4344,7 @@ export function App(): React.ReactElement {
                         <input
                           type="range"
                           data-testid="settings-script-text-size-slider"
-                          min={14}
+                          min={12}
                           max={48}
                           step={1}
                           value={panelAppearance.scriptTextSizePx}

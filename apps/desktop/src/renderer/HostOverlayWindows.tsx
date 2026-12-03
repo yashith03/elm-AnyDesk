@@ -1167,7 +1167,7 @@ export function HostSettingsPopup(props: {
           <input
             type="range"
             data-testid="settings-script-text-size-slider"
-            min={14}
+            min={12}
             max={48}
             step={1}
             value={appearance.scriptTextSizePx}

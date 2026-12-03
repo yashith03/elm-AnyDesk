@@ -14,6 +14,28 @@ export interface FloatingPanelLayout {
   readonly chatHeight: number;
 }
 
+export const SCRIPT_FONT_SIZE_OPTIONS = Object.freeze([
+  12, 14, 16, 18, 20, 24, 28, 32, 36, 40,
+] as const);
+
+export type ScriptFontSizeOption = (typeof SCRIPT_FONT_SIZE_OPTIONS)[number];
+
+export function resolveNearestScriptFontSizeOption(
+  sizePx: number
+): ScriptFontSizeOption {
+  if (!Number.isFinite(sizePx)) return 20;
+  let nearest: ScriptFontSizeOption = SCRIPT_FONT_SIZE_OPTIONS[0];
+  let bestDiff = Math.abs(sizePx - nearest);
+  for (const option of SCRIPT_FONT_SIZE_OPTIONS) {
+    const diff = Math.abs(sizePx - option);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      nearest = option;
+    }
+  }
+  return nearest;
+}
+
 export const DEFAULT_FLOATING_PANEL_APPEARANCE: FloatingPanelAppearance =
   Object.freeze({
     barBgOpacity: 0.92,
@@ -21,7 +43,7 @@ export const DEFAULT_FLOATING_PANEL_APPEARANCE: FloatingPanelAppearance =
     scriptBgOpacity: 0.92,
     barTextSizePx: 13,
     chatTextSizePx: 14,
-    scriptTextSizePx: 24,
+    scriptTextSizePx: 20,
   });
 
 export const DEFAULT_FLOATING_PANEL_LAYOUT: FloatingPanelLayout = Object.freeze({
@@ -72,7 +94,7 @@ export function sanitizeFloatingPanelAppearance(
     scriptTextSizePx: Math.round(
       clampNumber(
         raw?.scriptTextSizePx ?? DEFAULT_FLOATING_PANEL_APPEARANCE.scriptTextSizePx,
-        14,
+        12,
         48
       )
     ),

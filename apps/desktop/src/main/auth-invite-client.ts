@@ -751,6 +751,7 @@ export class DesktopAuthAndInviteController {
         missing.push('presence_heartbeat');
       }
       const compatible = missing.length === 0;
+      const missingMultiViewer = missing.includes('multi_viewer_sessions');
       this.backendCompatibility = {
         checked: true,
         compatible,
@@ -761,6 +762,8 @@ export class DesktopAuthAndInviteController {
             : null,
         message: compatible
           ? null
+          : missingMultiViewer
+          ? `Outdated backend API (${this.apiBaseUrl}) is missing required capability 'multi_viewer_sessions' (missing: ${missing.join(', ')}). Additional viewers will be rejected with USER_ALREADY_IN_ACTIVE_SESSION until the latest @elm/api Worker is deployed.`
           : `Backend API is missing required capabilities (${missing.join(', ')}). Running in compatibility fallback mode; deploy the latest @elm/api Worker.`,
       };
       if (!compatible) {
@@ -2004,6 +2007,22 @@ export class DesktopAuthAndInviteController {
           };
         }
       }
+      if (
+        !res.ok &&
+        res.errorCode === 'USER_ALREADY_IN_ACTIVE_SESSION' &&
+        this.backendCompatibility.checked &&
+        this.backendCompatibility.missingCapabilities.includes(
+          'multi_viewer_sessions'
+        )
+      ) {
+        return {
+          ...res,
+          errorMessage: `${res.errorMessage ?? 'Target is already in an active session.'} Backend API (${this.apiBaseUrl}) is outdated and missing 'multi_viewer_sessions'; deploy the latest @elm/api Worker to allow up to 4 viewers.`,
+        } as ApiActionResult<{
+          invite: InviteSummary;
+          snapshot: PresenceStateSnapshot;
+        }>;
+      }
       return res as ApiActionResult<{
         invite: InviteSummary;
         snapshot: PresenceStateSnapshot;
@@ -2172,6 +2191,22 @@ export class DesktopAuthAndInviteController {
             },
           };
         }
+      }
+      if (
+        !res.ok &&
+        res.errorCode === 'USER_ALREADY_IN_ACTIVE_SESSION' &&
+        this.backendCompatibility.checked &&
+        this.backendCompatibility.missingCapabilities.includes(
+          'multi_viewer_sessions'
+        )
+      ) {
+        return {
+          ...res,
+          errorMessage: `${res.errorMessage ?? 'Target is already in an active session.'} Backend API (${this.apiBaseUrl}) is outdated and missing 'multi_viewer_sessions'; deploy the latest @elm/api Worker to allow up to 4 viewers.`,
+        } as ApiActionResult<{
+          invite: InviteSummary;
+          snapshot: PresenceStateSnapshot;
+        }>;
       }
       return res as ApiActionResult<{
         invite: InviteSummary;

@@ -28,7 +28,9 @@ registerHooks({
 import { isAlwaysProtectedWindowKey } from '../src/shared/capture-protection.ts';
 import {
   DEFAULT_FLOATING_PANEL_APPEARANCE,
+  resolveNearestScriptFontSizeOption,
   sanitizeFloatingPanelAppearance,
+  SCRIPT_FONT_SIZE_OPTIONS,
 } from '../src/shared/floating-panel.ts';
 import {
   createDefaultScriptsCollectionState,
@@ -169,7 +171,7 @@ test('Script Opacity, Script Text Size, and always-protected capture status are 
     scriptTextSizePx: 8,
   });
   assert.equal(clampedLow.scriptBgOpacity, 0.35);
-  assert.equal(clampedLow.scriptTextSizePx, 14);
+  assert.equal(clampedLow.scriptTextSizePx, 12);
 
   const clampedHigh = sanitizeFloatingPanelAppearance({
     scriptBgOpacity: 2.5,
@@ -183,9 +185,50 @@ test('Script Opacity, Script Text Size, and always-protected capture status are 
     defaults.scriptBgOpacity,
     DEFAULT_FLOATING_PANEL_APPEARANCE.scriptBgOpacity
   );
+  assert.equal(defaults.scriptTextSizePx, 20);
   assert.equal(
     defaults.scriptTextSizePx,
     DEFAULT_FLOATING_PANEL_APPEARANCE.scriptTextSizePx
+  );
+
+  // Font size dropdown presets and nearest-option resolution
+  assert.deepEqual(
+    [...SCRIPT_FONT_SIZE_OPTIONS],
+    [12, 14, 16, 18, 20, 24, 28, 32, 36, 40]
+  );
+  assert.equal(resolveNearestScriptFontSizeOption(20), 20);
+  assert.equal(resolveNearestScriptFontSizeOption(12), 12);
+  assert.equal(resolveNearestScriptFontSizeOption(40), 40);
+  assert.equal(resolveNearestScriptFontSizeOption(22), 20);
+  assert.equal(resolveNearestScriptFontSizeOption(23), 24);
+  assert.equal(resolveNearestScriptFontSizeOption(48), 40);
+});
+
+test('ScriptPopupWindow places Font Size dropdown before Reset and persists selection locally', () => {
+  const scriptUi = fs.readFileSync(
+    path.join(desktopDir, 'src/renderer/ScriptPopupWindow.tsx'),
+    'utf8'
+  );
+  const mainTs = fs.readFileSync(
+    path.join(desktopDir, 'src/main/index.ts'),
+    'utf8'
+  );
+
+  const fontSelectIdx = scriptUi.indexOf('data-testid="script-font-size-select"');
+  const resetBtnIdx = scriptUi.indexOf('data-testid="script-reset-btn"');
+  assert.ok(fontSelectIdx > 0, 'Font size dropdown must exist');
+  assert.ok(resetBtnIdx > 0, 'Reset button must exist');
+  assert.ok(
+    fontSelectIdx < resetBtnIdx,
+    'Font size dropdown must appear directly before Reset button'
+  );
+  assert.ok(
+    scriptUi.includes('setFloatingAppearance'),
+    'Font size dropdown must persist via setFloatingAppearance'
+  );
+  assert.ok(
+    mainTs.includes('elm-floating-appearance.json'),
+    'Main process must persist floating appearance locally in userData'
   );
 });
 

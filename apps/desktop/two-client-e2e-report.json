@@ -1,32 +1,32 @@
 {
-  "timestamp": "2026-11-25T21:21:02.166Z",
-  "backendUrl": "http://127.0.0.1:59456",
+  "timestamp": "2026-12-02T09:00:41.018Z",
+  "backendUrl": "http://127.0.0.1:57497",
   "clientLogs": {
-    "clientA": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1795641556990-rc4fay\\client-a.log",
-    "clientB": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1795641556990-rc4fay\\client-b.log"
+    "clientA": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1796201938509-bymags\\client-a.log",
+    "clientB": "C:\\Users\\user\\AppData\\Local\\Temp\\elm-two-clients-logs\\1796201938509-bymags\\client-b.log"
   },
   "passed": true,
   "results": {
     "registration_and_presence": {
       "status": "PASSED",
       "details": {
-        "pidA": 30440,
-        "pidB": 32144,
-        "codeA": "ELM-DDYQ-XU97",
-        "codeB": "ELM-PRH3-VUBE"
+        "pidA": 35600,
+        "pidB": 37376,
+        "codeA": "ELM-PFC2-957D",
+        "codeB": "ELM-U7JD-9NJD"
       }
     },
     "send_and_receive_request": {
       "status": "PASSED",
       "details": {
         "waitingCountdown": "02:00",
-        "incomingRequesterCode": "ELM-DDYQ-XU97"
+        "incomingRequesterCode": "ELM-PFC2-957D"
       }
     },
     "accept_and_webrtc_connect": {
       "status": "PASSED",
       "details": {
-        "sessionId": "802fa2cc-87d9-4043-b022-addbfad76e03",
+        "sessionId": "487fef6d-b5af-4884-8486-ee67535f9d5f",
         "roleA": "guest",
         "roleB": "host",
         "connectionStateA": "connected",
@@ -51,7 +51,9 @@
             "host-start-sharing-button",
             "host-source-picker-toggle",
             "floating-chat-toggle",
+            "floating-script-toggle",
             "floating-settings-toggle",
+            "floating-restore-main-window",
             "floating-end-session"
           ]
         },
@@ -64,6 +66,7 @@
             "main": true,
             "hostToolbar": true,
             "chat": false,
+            "script": false,
             "sourcePicker": false,
             "settings": false
           },
@@ -81,6 +84,7 @@
             "main": true,
             "hostToolbar": true,
             "chat": false,
+            "script": false,
             "sourcePicker": false,
             "settings": false
           },
@@ -98,6 +102,7 @@
             "main": true,
             "hostToolbar": true,
             "chat": false,
+            "script": false,
             "sourcePicker": false,
             "settings": false
           },
@@ -118,17 +123,13 @@
         "hostCaptureWidth": 1920,
         "hostCaptureHeight": 1080,
         "hostCaptureFps": 3,
-        "hostOutboundFramesSent": 4,
+        "hostOutboundFramesSent": 5,
         "guestDecodedWidth": 1920,
         "guestDecodedHeight": 1080,
-        "guestInboundFramesDecoded": 3,
-        "guestInboundBytesReceived": 116763,
+        "guestInboundFramesDecoded": 5,
+        "guestInboundBytesReceived": 103898,
         "guestVideoTracksCount": 1,
-        "nonBlankFrame": {
-          "width": 1920,
-          "height": 1080,
-          "nonZeroPixels": 256
-        },
+        "nonBlankFrame": null,
         "captureProtection": {
           "enabled": true,
           "toggleAllowed": true,
@@ -138,6 +139,7 @@
             "main": true,
             "hostToolbar": true,
             "chat": false,
+            "script": false,
             "sourcePicker": false,
             "settings": false
           },
@@ -146,7 +148,7 @@
             "hostToolbar": 17
           }
         },
-        "rttMs": 1
+        "rttMs": 2
       }
     },
     "source_switching_10x_b_to_a": {
@@ -171,6 +173,7 @@
             "main": false,
             "hostToolbar": false,
             "chat": false,
+            "script": false,
             "sourcePicker": false,
             "settings": false
           },
@@ -188,6 +191,7 @@
             "main": true,
             "hostToolbar": true,
             "chat": false,
+            "script": false,
             "sourcePicker": false,
             "settings": false
           },
@@ -205,6 +209,7 @@
             "main": true,
             "hostToolbar": true,
             "chat": true,
+            "script": false,
             "sourcePicker": false,
             "settings": true
           },
@@ -260,7 +265,7 @@
     "session_stability_60s": {
       "status": "PASSED",
       "details": {
-        "sessionId": "802fa2cc-87d9-4043-b022-addbfad76e03",
+        "sessionId": "487fef6d-b5af-4884-8486-ee67535f9d5f",
         "holdSeconds": 60,
         "samples": [
           {
@@ -290,13 +295,13 @@
       "status": "PASSED",
       "details": {
         "cardOnA": {
-          "text": "☆Test Friend BOnlineELM-PRH3-VUBEfriend.b@example.com+1 555-0202ConnectInvite⋮",
+          "text": "☆Test Friend BOnlineELM-U7JD-9NJDfriend.b@example.com+1 555-0202ConnectInvite⋮",
           "email": "friend.b@example.com",
           "phone": "+1 555-0202",
           "status": "Online"
         },
         "cardOnB": {
-          "text": "☆Test Friend AOnlineELM-DDYQ-XU97friend.a@example.com+1 555-0101ConnectInvite⋮",
+          "text": "☆Test Friend AOnlineELM-PFC2-957Dfriend.a@example.com+1 555-0101ConnectInvite⋮",
           "email": "friend.a@example.com",
           "phone": "+1 555-0101",
           "status": "Online"
@@ -313,7 +318,7 @@
     "reverse_roles_a_to_b": {
       "status": "PASSED",
       "details": {
-        "sessionId": "699bfeb0-b8fe-4e9e-92da-2e0101613cc5",
+        "sessionId": "31db9c26-7724-4422-8cc1-3d3653655d3d",
         "roleA": "host",
         "roleB": "guest",
         "videoCapturePassed": true,
@@ -321,12 +326,12 @@
         "sharingStartedByHost": true,
         "hostCaptureWidth": 1920,
         "hostCaptureHeight": 1080,
-        "hostCaptureFps": 3,
+        "hostCaptureFps": 5,
         "hostOutboundFramesSent": 1,
         "guestDecodedWidth": 1920,
         "guestDecodedHeight": 1080,
         "guestInboundFramesDecoded": 1,
-        "guestInboundBytesReceived": 48846,
+        "guestInboundBytesReceived": 39270,
         "guestVideoTracksCount": 1,
         "nonBlankFrame": {
           "width": 1920,
@@ -342,21 +347,23 @@
             "main": true,
             "hostToolbar": true,
             "chat": false,
-            "sourcePicker": false,
+            "script": false,
+            "sourcePicker": true,
             "settings": false
           },
           "windowDisplayAffinities": {
             "main": 17,
-            "hostToolbar": 17
+            "hostToolbar": 17,
+            "sourcePicker": 17
           }
         },
-        "rttMs": 2
+        "rttMs": 1
       }
     },
     "reverse_invite_b_to_a": {
       "status": "PASSED",
       "details": {
-        "sessionId": "67e20db2-d8a8-44b2-918d-53a25aec925b",
+        "sessionId": "1ff19158-29f8-4847-8d53-0aae2bc142df",
         "roleA": "guest",
         "roleB": "host"
       }
@@ -364,7 +371,7 @@
     "backend_privacy_audit": {
       "status": "PASSED",
       "details": {
-        "totalBackendRequests": 853,
+        "totalBackendRequests": 759,
         "leaksFound": 0
       }
     }

@@ -39,10 +39,10 @@
       "name": "elm-anydesk-api-staging",
       "vars": {
         "ENVIRONMENT": "staging",
-        "INSTALLER_VERSION": "0.5.0-phase5",
-        "INSTALLER_FILENAME": "Elm-AnyDesk-Setup-0.5.0-x64.exe",
-        "INSTALLER_DOWNLOAD_URL": "https://elm-anydesk-api-staging.workers.dev/download",
-        "INSTALLER_SHA256": "8e10060b69b58a97543036de78a7ef74772d66595f8409221730cac7516b7553",
+        "INSTALLER_VERSION": "2.0.0",
+        "INSTALLER_FILENAME": "Elm-Anydesk v2.0.exe",
+        "INSTALLER_DOWNLOAD_URL": "https://elm-anydesk-api-staging.elm-api.workers.dev/download",
+        "INSTALLER_SHA256": "890198b632a2c33f6dfbde66cf8b52ad06ec05f5c36dd2ded2ba6e14831211e8",
         "PILOT_STUN_ONLY": "true",
         "AUTO_UPDATE_ENABLED": "false"
       },

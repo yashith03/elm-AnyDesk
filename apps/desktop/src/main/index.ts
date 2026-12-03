@@ -103,6 +103,38 @@ function getProtectedRegistry(): ProtectedWindowRegistry {
 let floatingAppearance: FloatingPanelAppearance = {
   ...DEFAULT_FLOATING_PANEL_APPEARANCE,
 };
+let floatingAppearanceLoaded = false;
+
+function getFloatingAppearancePath(): string {
+  return path.join(app.getPath('userData'), 'elm-floating-appearance.json');
+}
+
+function loadFloatingAppearanceOnce(): FloatingPanelAppearance {
+  if (floatingAppearanceLoaded) return floatingAppearance;
+  floatingAppearanceLoaded = true;
+  try {
+    const filePath = getFloatingAppearancePath();
+    if (fs.existsSync(filePath)) {
+      const raw = JSON.parse(
+        fs.readFileSync(filePath, 'utf8')
+      ) as Partial<FloatingPanelAppearance>;
+      floatingAppearance = sanitizeFloatingPanelAppearance(raw);
+    }
+  } catch {
+    // Fallback to defaults if file is unreadable or corrupt
+  }
+  return floatingAppearance;
+}
+
+function saveFloatingAppearanceToDisk(next: FloatingPanelAppearance): void {
+  try {
+    const filePath = getFloatingAppearancePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(next, null, 2), 'utf8');
+  } catch {
+    // Ignore non-fatal disk persistence errors
+  }
+}
 
 function getAllOpenUiWindows(): BrowserWindow[] {
   return [
@@ -186,7 +218,7 @@ function broadcastHostOverlayState(): void {
     settingsOpen: Boolean(
       settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.isVisible()
     ),
-    appearance: floatingAppearance,
+    appearance: loadFloatingAppearanceOnce(),
     captureProtection: captureProtection.getState(getProtectedRegistry()),
   };
   hostOverlayState = nextState;
@@ -1727,7 +1759,7 @@ function registerIpcHandlers(): void {
           !settingsWindow.isDestroyed() &&
           settingsWindow.isVisible()
       ),
-      appearance: floatingAppearance,
+      appearance: loadFloatingAppearanceOnce(),
       captureProtection: captureProtection.getState(getProtectedRegistry()),
     };
   });
@@ -1910,17 +1942,19 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'elm:floating-appearance-get',
     (): FloatingPanelAppearance => {
-      return floatingAppearance;
+      return loadFloatingAppearanceOnce();
     }
   );
 
   ipcMain.handle(
     'elm:floating-appearance-set',
     (_event, patch: Partial<FloatingPanelAppearance>): FloatingPanelAppearance => {
+      const current = loadFloatingAppearanceOnce();
       floatingAppearance = sanitizeFloatingPanelAppearance({
-        ...floatingAppearance,
+        ...current,
         ...patch,
       });
+      saveFloatingAppearanceToDisk(floatingAppearance);
       broadcastFloatingAppearance();
       return floatingAppearance;
     }

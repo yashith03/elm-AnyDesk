@@ -959,11 +959,17 @@ test('Phase 8E/8F & Phase 7: Missing snapshot on POST /invites and POST /session
   try {
     await controller.saveLocalProfile({ name: 'NoSnap User' });
 
-    // Phase 7: Legacy backend without capabilities advertised -> incompatible
+    // Phase 7: Legacy backend without capabilities advertised -> incompatible with actionable multi-viewer guidance
     const legacyCompat = await controller.checkBackendCompatibility();
     assert.equal(legacyCompat.checked, true);
     assert.equal(legacyCompat.compatible, false);
     assert.ok(legacyCompat.missingCapabilities.includes('presence_heartbeat'));
+    assert.ok(legacyCompat.missingCapabilities.includes('multi_viewer_sessions'));
+    assert.ok(
+      legacyCompat.message?.includes('multi_viewer_sessions') &&
+        legacyCompat.message?.includes('USER_ALREADY_IN_ACTIVE_SESSION'),
+      'Expected actionable multi-viewer compatibility warning message'
+    );
 
     // Phase 7: Updated backend advertising capabilities -> compatible
     advertiseCapabilities = true;
